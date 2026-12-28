@@ -317,6 +317,15 @@ def time_left(seconds):
     return f"{max(1, int(seconds // 60))} min left"
 
 
+def ago(seconds):
+    minutes = max(0, int(seconds // 60))
+    if minutes < 60:
+        return f"{minutes} min ago" if minutes else "just now"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // (24 * 60)} days ago"
+
+
 def due_text(due, now):
     return f"{when(due)} ({time_left(due - now)})" if due else "No due date set"
 
@@ -481,11 +490,13 @@ def check_assignments(store, prefix, site, course_id, assignments, now):
         due, cutoff = a.get("duedate") or 0, a.get("cutoffdate") or 0
         new = {"due": due, "cutoff": cutoff,
                "files": file_map(a.get("introattachments")),
-               "text": digest(a["intro"]) if "intro" in a else None}
+               "text": digest(a["intro"]) if "intro" in a else None,
+               "body": readable(a["intro"]) if "intro" in a else None}
         if old == new:
             continue
         store.set(key, new)
-        if first_time:
+        if first_time or old and all(old.get(k) == new[k] for k in ("due", "cutoff", "files", "text")):
+            # The second case was saved by an older version, which did not keep the instructions.
             continue
         name = f"<b>{esc(a['name'])}</b>"
         open_link = link(f"{site['url']}/mod/assign/view.php?id={a['cmid']}")
@@ -510,7 +521,8 @@ def check_assignments(store, prefix, site, course_id, assignments, now):
                 lines.append(f"Final cut-off now: {when(cutoff) if cutoff else 'none'}")
             lines += file_changes(old["files"], new["files"])
             if None not in (old["text"], new["text"]) and old["text"] != new["text"]:
-                lines.append("• Instructions changed")
+                lines += ["📋 <b>Instructions changed</b>"] + notice_changes(old.get("body"), a["intro"])
+                lines += post_links(a["intro"])
             if not lines:
                 continue
             title = "⚠️ Deadline changed" if old["due"] != due else "✏️ Assignment updated"
@@ -675,16 +687,21 @@ def get_assignments(site, courses):
     return {c["id"]: c["assignments"] for c in data.get("courses", [])}
 
 
-def optional(what, fetch, *args):
-    """Extras must not stop notes and assignments from being checked."""
+def optional(what, fetch, *args, problems=None):
+    """Extras must not stop notes and assignments from being checked.
+
+    A failure returns None and is added to problems as {what: reason}."""
     try:
         return fetch(*args)
     except MoodleError as e:
         if e.code == "invalidtoken":
             raise
-        log.warning("Skipped %s: %s", what, e)
+        reason = str(e)
     except BotError as e:
-        log.warning("Skipped %s: %s", what, e)
+        reason = str(e)
+    log.warning("Skipped %s: %s", what, reason)
+    if problems is not None:
+        problems[what] = reason
     return None
 
 
@@ -707,15 +724,16 @@ def get_quizzes(site, courses):
     return data["quizzes"]
 
 
-def scan_site(store, code, site, now):
+def scan_site(store, code, site, now, problems=None):
     """Compare one semester site with the saved state and queue messages.
 
-    Returns the course files it saw, for automatic downloads."""
+    Returns the course files it saw, for automatic downloads. Parts that could not be read go in problems."""
+    problems = {} if problems is None else problems
     files = []
     courses = get_courses(site)
     assignments = get_assignments(site, courses)
-    forums = optional("forums", get_forums, site, courses) if courses else []
-    quizzes = optional("quizzes", get_quizzes, site, courses) if courses else []
+    forums = optional("announcements", get_forums, site, courses, problems=problems) if courses else []
+    quizzes = optional("quizzes", get_quizzes, site, courses, problems=problems) if courses else []
     forum_text = {f["cmid"]: f.get("intro") for f in forums or []}
     welcome = store.get(f"{code}:welcomed") is None
     failed = 0
@@ -728,6 +746,8 @@ def scan_site(store, code, site, now):
             log.warning("Skipped course %s: %s", course["id"], e)
             failed += 1
             sections = None
+            if not is_muted(store, code, "course", course["id"]):
+                problems[f"notes in {course_name(course)}"] = str(e)
         title = course.get("fullname") or course.get("shortname") or "Course"
         is_new = store.get(f"{code}:base:content:{course['id']}") is None
         events = []
@@ -743,8 +763,10 @@ def scan_site(store, code, site, now):
             events += check_assignments(store, code, site, course["id"], found, now)
             events += check_reminders(store, code, site, found, now)
         if forums is not None:
-            posts = optional("announcements", get_posts, site,
-                             [f for f in forums if f["course"] == course["id"]])
+            muted = is_muted(store, code, "course", course["id"])
+            posts = optional(f"announcements in {course_name(course)}", get_posts, site,
+                             [f for f in forums if f["course"] == course["id"]],
+                             problems=None if muted else problems)
             if posts is not None:
                 events += check_announcements(store, code, site, course["id"], posts, now)
         if quizzes is not None:
@@ -775,10 +797,10 @@ def active_sites(cfg, now):
             if not (site.get("retire_at") and now > site["retire_at"])}
 
 
-def fetch_work(site):
+def fetch_work(site, problems=None):
     courses = get_courses(site)
     assignments = get_assignments(site, courses)
-    quizzes = (optional("quizzes", get_quizzes, site, courses) or []) if courses else []
+    quizzes = (optional("quizzes", get_quizzes, site, courses, problems=problems) or []) if courses else []
     return courses, assignments, quizzes
 
 
@@ -802,9 +824,9 @@ def short_title(name, course):
     return name.capitalize() if name.isupper() and len(name) > 20 else name
 
 
-def due_items(store, code, site, now, days):
+def due_items(store, code, site, now, days, problems=None):
     """Unfinished assignments and quizzes, soonest first."""
-    courses, assignments, quizzes = fetch_work(site)
+    courses, assignments, quizzes = fetch_work(site, problems)
     items = []
     for course in courses:
         if is_muted(store, code, "course", course["id"]):
@@ -837,9 +859,9 @@ def due_items(store, code, site, now, days):
 
 def due_report(store, cfg, now, days, title):
     """Return (message, number of items)."""
-    items = []
+    items, problems = [], {}
     for code, site in active_sites(cfg, now).items():
-        items += due_items(store, code, site, now, days)
+        items += due_items(store, code, site, now, days, problems)
     items.sort(key=lambda i: i["at"])
     today = datetime.fromtimestamp(now, MYT).date()
     days_shown, entries = {}, {}
@@ -876,7 +898,9 @@ def due_report(store, cfg, now, days, title):
         for e in rows:
             more = "".join(f" + {link(u, f'copy {n}')}" for n, u in enumerate(e["urls"][1:], 2))
             lines += [f"• {link(e['urls'][0], esc(e['name'], 90))}{more}", f"   {e['detail']}"]
-    if not items:
+    if problems:
+        lines += ["", f"⚠️ Moodle did not show {esc(', '.join(problems))}, so this list may be incomplete."]
+    elif not items:
         lines.append(f"Nothing unfinished in the next {days} days. 🎉")
     return "\n".join(lines), len(items)
 
@@ -1573,6 +1597,56 @@ def check_semester(store, cfg, now):
     store.commit()
 
 
+def track_parts(store, code, problems, now):
+    """Remember which parts of Moodle could not be read, and say so once if it goes on."""
+    key = f"{code}:parts"
+    old, new = store.get(key) or {}, {}
+    for what, reason in problems.items():
+        part = {"count": 0, "since": now, "told": False, **old.get(what, {}), "reason": reason[:200]}
+        part["count"] += 1
+        new[what] = part
+    bad = [w for w, p in new.items() if p["count"] >= FAILURES_BEFORE_ALERT and not p["told"]]
+    good = [w for w, p in old.items() if p["told"] and w not in new]
+    if bad:
+        lines = [f"⚠️ <b>Part of Moodle could not be read</b> in the last {FAILURES_BEFORE_ALERT} scans:"]
+        lines += [f"• {esc(w)}" for w in bad]
+        store.queue("\n".join(lines + ["You may be missing updates there, so check Moodle yourself. "
+                                       "Everything else is still being watched. Details: /status"]))
+        for w in bad:
+            new[w]["told"] = True
+    if good:
+        store.queue("\n".join(["✅ <b>Working again:</b>"] + [f"• {esc(w)}" for w in good]))
+    store.set(key, new)
+    store.set(f"{code}:last_ok", now)
+    store.set(f"{code}:last_error", None)
+
+
+def status_report(store, cfg, now):
+    """What the bot last managed to check. Reads only saved results, so it also works when Moodle is down."""
+    hours, lines = cfg.get("scan_hours"), ["🩺 <b>Status</b>"]
+    for code in active_sites(cfg, now):
+        last, error = store.get(f"{code}:last_ok"), store.get(f"{code}:last_error")
+        lines += ["", f"<b>{semester_name(code)}</b>"]
+        if error:
+            lines.append(f"❗ The last scan failed, {ago(now - error['at'])}: {esc(error['reason'])}")
+            if error["login"]:
+                lines.append(f"Run on your PC: <code>python moodle_bot.py login --semester {code}</code>")
+        if last:
+            lines.append(f"{'Last good scan' if error else '✅ Last scan'}: {when(last)} ({ago(now - last)})")
+            if hours and not error and now - last > (2 * hours + 1) * HOUR:
+                lines.append(f"⚠️ It should scan every {hours} hour(s). The computer was probably off or asleep. "
+                             "Send /scan to check now.")
+        elif not error:
+            lines.append("No scan recorded yet. Send /scan.")
+        for what, p in (store.get(f"{code}:parts") or {}).items():
+            lines.append(f"⚠️ Not readable since {when(p['since'])}: {esc(what)} ({esc(p['reason'])})")
+    waiting = store.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+    lines += ["", f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}"]
+    if waiting:
+        lines.append(f"✉️ {waiting} message(s) waiting to be sent at the next scan")
+    return "\n".join(lines)
+
+
 def scan(now=None, telegram_reply=False):
     now = int(now or time.time())
     cfg = load_config()
@@ -1589,18 +1663,25 @@ def scan(now=None, telegram_reply=False):
             log.warning("Semester check: %s", e)
         for code, site in active_sites(cfg, now).items():
             fails, token_alert, fail_alert = (f"{code}:{k}" for k in ("fails", "token_alert", "fail_alert"))
+            problems = {}
             try:
-                files = scan_site(store, code, site, now)
+                files = scan_site(store, code, site, now, problems)
+                track_parts(store, code, problems, now)
                 store.set(fails, 0)
                 store.set(token_alert, False)
                 store.set(fail_alert, False)
                 store.commit()      # new state and its messages are saved together
                 downloads.append((code, site, files))
-            except BotError as e:
+            except Exception as e:      # also bugs and odd replies: they must not fail in silence
                 store.rollback()
                 ok = False
-                log.error("Scan of %s failed: %s", code, e)
-                if isinstance(e, MoodleError) and e.code == "invalidtoken":
+                known = isinstance(e, BotError)
+                log.error("Scan of %s failed: %s", code, e, exc_info=not known)
+                reason = str(e) if known else "Unexpected error, see data/bot.log on your PC"
+                expired = isinstance(e, MoodleError) and e.code == "invalidtoken"
+                store.set(f"{code}:last_error", {"at": now, "reason": reason[:300], "login": expired})
+                store.commit()
+                if expired:
                     alert_once(cfg, store, token_alert,
                                f"🔑 Your Moodle login for {semester_name(code)} has expired. Run on your PC:\n"
                                f"<code>python moodle_bot.py login --semester {code}</code>")
@@ -1610,7 +1691,7 @@ def scan(now=None, telegram_reply=False):
                 store.commit()
                 if count >= FAILURES_BEFORE_ALERT:
                     alert_once(cfg, store, fail_alert,
-                               f"❗ The last {count} Moodle scans failed, so you may be missing updates.\n{esc(str(e))}")
+                               f"❗ The last {count} Moodle scans failed, so you may be missing updates.\n{esc(reason)}")
         try:
             queue_digest(store, cfg, now)
         except BotError as e:
@@ -1765,6 +1846,11 @@ def cmd_muted(_):
         show(muted_report(store, need_setup()))
 
 
+def cmd_status(_):
+    with closing(Store()) as store:
+        show(status_report(store, need_setup(), int(time.time())))
+
+
 def cmd_digest(args):
     cfg = need_setup()
     if args.hour == "off":
@@ -1869,6 +1955,7 @@ HELP = """<b>UTM Moodle bot</b>
 /mute name - stop reminders for an item
 /unmute name - turn them back on
 /muted - list muted items
+/status - see if everything is being checked
 /settings - see your settings
 /videos on or off - download videos
 /autodownload on or off - save new files at every scan"""
@@ -1883,7 +1970,7 @@ def command_menu():
     if shutil.which("claude"):
         menu["guide"] = "How to do an assignment, how hard and how long"
         menu["draft"] = "Study draft for an assignment"
-    menu.update(muted="Muted items", settings="See and change settings", help="All commands")
+    menu.update(muted="Muted items", status="Is everything being checked?", settings="See and change settings", help="All commands")
     return [{"command": name, "description": text} for name, text in menu.items()]
 
 
@@ -1944,6 +2031,8 @@ def answer(cfg, text):
             return unmute(store, cfg, rest)
         if command == "/muted":
             return muted_report(store, cfg)
+        if command == "/status":
+            return status_report(store, load_config(), now)
     return HELP + (CLAUDE_HELP if shutil.which("claude") else "")
 
 
@@ -2193,6 +2282,7 @@ def main(argv=None):
         "mute": (cmd_mute, "stop reminders for an item or a whole course"),
         "unmute": (cmd_unmute, "undo mute"),
         "muted": (cmd_muted, "list muted items"),
+        "status": (cmd_status, "show when Moodle was last checked, and what could not be read"),
         "digest": (cmd_digest, "daily deadline summary"),
         "download": (cmd_download, "save course files into folders"),
         "folder": (cmd_folder, "use your own folder for a course"),

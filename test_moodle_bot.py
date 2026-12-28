@@ -223,6 +223,37 @@ class BotTest(unittest.TestCase):
         self.assertIn("New due date: " + bot.when(NOW + 11 * D), out)
         self.assertEqual(self.scan(), "")
 
+    def test_changed_instructions_show_what_changed(self):
+        a = FAKE.assignments[1][0]
+        a["intro"] = "<p>Work alone.</p><p>Write a report.</p><p>Maximum 10 pages.</p><p>Use APA.</p>"
+        self.scan()
+        a["intro"] = ('<p>Work alone.</p><p>Write a report.</p><p>Maximum 8 pages &amp; a cover.</p><p>Use APA.</p>'
+                      '<a href="https://example.com/form">Form</a>')
+        out = self.scan()
+        self.assertIn("Instructions changed", out)
+        self.assertIn("Maximum 8 pages &amp; a cover.", out)
+        self.assertIn("<s>Maximum 10 pages.</s>", out)
+        self.assertIn("https://example.com/form", out)
+        self.assertNotIn("Work alone", out)
+        self.assertEqual(self.scan(), "")
+        a["intro"] = ""
+        self.assertIn("Removed:", self.scan())
+
+    def test_instructions_saved_by_an_older_version(self):
+        self.scan()
+
+        def older():
+            with bot.closing(bot.Store()) as store:
+                saved = store.get("26271:assign:5")
+                del saved["body"]
+                store.set("26271:assign:5", saved)
+                store.commit()
+        older()
+        self.assertEqual(self.scan(), "")           # upgrading is silent
+        older()
+        FAKE.assignments[1][0]["intro"] = "<p>Do it by hand</p>"
+        self.assertIn("Now says:\nDo it by hand", self.scan())
+
     def test_malaysia_time(self):
         self.assertEqual(bot.when(1_800_000_000), "Fri 15 Jan 2027, 4:00 PM")
 
@@ -369,6 +400,67 @@ class BotTest(unittest.TestCase):
         FAKE.contents[1][0]["modules"].append(Fake.module(11, "Still works", "a.pdf"))
         self.assertIn("Still works", self.scan())
         self.assertTrue(self.ok)
+
+    def test_unreadable_part_alerts_once_and_when_it_recovers(self):
+        self.scan()
+        FAKE.broken = {"mod_quiz_get_quizzes_by_courses"}
+        out = [self.scan(NOW + n * H) for n in range(5)]
+        self.assertEqual([bool(x) for x in out], [False, False, True, False, False])
+        self.assertIn("• quizzes", out[2])
+        status = self.ask("/status")
+        self.assertIn("quizzes", status)
+        self.assertIn(bot.when(NOW), status)         # since the first failure
+        self.assertIn("may be incomplete", self.due()[0])
+        FAKE.broken = set()
+        self.assertIn("Working again", self.scan())
+        self.assertNotIn("quizzes", self.ask("/status"))
+        FAKE.broken = {"mod_quiz_get_quizzes_by_courses"}
+        self.scan()
+        FAKE.broken = set()
+        self.assertEqual(self.scan(), "")            # a short failure is not worth a message
+
+    def test_unreadable_course_is_named_unless_muted(self):
+        FAKE.courses.append({"id": 2, "fullname": "Physics"})
+        FAKE.contents[2] = []
+        self.scan()
+        real = FAKE.moodle
+
+        def moodle(q):
+            if q["wsfunction"] == "core_course_get_contents" and q["courseid"] == "2":
+                return {"exception": "x", "errorcode": "nope", "message": "bad"}
+            return real(q)
+        with mock.patch.object(FAKE, "moodle", moodle):
+            out = [self.scan() for _ in range(3)]
+            self.assertIn("notes in Physics", out[2])
+            self.ask("/mute course:2")
+            self.scan()
+            self.assertNotIn("Physics", self.ask("/status"))
+
+    def test_status(self):
+        with mock.patch.object(bot.time, "time", return_value=NOW + 25 * 60):
+            self.assertIn("No scan recorded yet", self.ask("/status"))
+            self.scan()
+            self.assertIn("25 min ago", self.ask("/status"))
+            FAKE.moodle_error = "invalidtoken"
+            self.scan(NOW + 20 * 60)
+            out = self.ask("/status")                # needs no answer from Moodle
+        self.assertIn("The last scan failed, 5 min ago", out)
+        self.assertIn("login --semester 26271", out)
+        self.assertIn("Last good scan", out)
+        FAKE.moodle_error = None
+        self.set_config(scan_hours=2)
+        self.scan()
+        with mock.patch.object(bot.time, "time", return_value=NOW + 9 * H):
+            self.assertIn("probably off or asleep", self.ask("/status"))
+
+    def test_unexpected_errors_are_reported_too(self):
+        self.scan()
+        with mock.patch.object(bot, "check_quizzes", side_effect=KeyError("secret detail")):
+            FAKE.quizzes = [Fake.quiz(8, "Q", NOW + D, NOW + D + H)]
+            out = [self.scan() for _ in range(3)]
+        self.assertFalse(self.ok)
+        self.assertIn("last 3 Moodle scans failed", out[2])
+        self.assertNotIn("secret detail", out[2])
 
     def test_telegram_outage_loses_nothing(self):
         self.scan()

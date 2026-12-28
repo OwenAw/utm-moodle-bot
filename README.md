@@ -25,11 +25,11 @@ Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
 ## What it tells you
 
 - new or updated notes, activities, text notices and the text under section headings, with what the text says
-- new assignments, changed deadlines, and reminders 3 days and 1 day before, unless you have submitted
+- new assignments, changed deadlines, what changed in the instructions, and reminders 3 days and 1 day before, unless you have submitted
 - new or edited posts in Announcements forums
 - quizzes 3 days and 1 day away, unless you have finished one attempt, and changed quiz dates
 - a daily summary of unfinished work, if you want one
-- a new semester site, an expired login, or repeated failed scans
+- a new semester site, an expired login, repeated failed scans, or one part of Moodle (such as quizzes or one course) that stays unreadable
 
 A quiz open for a day or less is counted from when it opens. A longer one is counted from when it closes.
 
@@ -58,6 +58,7 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 | `/mute name` | stop reminders for an assignment, quiz or whole course |
 | `/unmute name` | turn them back on |
 | `/muted` | list what is muted |
+| `/status` | see when Moodle was last checked and what could not be read |
 | `/settings` | see your settings |
 | `/videos on` or `off` | include or leave out videos in downloads |
 | `/autodownload on` or `off` | save new files at every scan |
@@ -73,6 +74,7 @@ Run these as `python moodle_bot.py <command>` in this folder.
 | Command | What it does |
 |---|---|
 | `due`, `scan`, `mute`, `unmute`, `muted` | same as in Telegram |
+| `status` | show when Moodle was last checked and what could not be read |
 | `list` | show everything the bot can see |
 | `digest 8` | send the daily summary at 8:00; `digest off` stops it |
 | `download` | save files you do not have; add `--dry-run` to see them first, `--course NAME` for one course, or `--videos off` to leave out videos |
