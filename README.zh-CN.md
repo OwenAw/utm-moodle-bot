@@ -28,7 +28,7 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 
 设置过程会连接 Telegram、登录 UTM，并开启自动扫描。你的密码只会发送给 UTM，不会被保存。
 
-电脑开着并且已登录系统时才会扫描。自动运行功能每天在 Windows 上使用；macOS 和 Linux 版还没有在真实电脑上试过。
+电脑开着并且已登录系统时才会扫描。自动运行功能每天在 Windows 上使用；macOS 和 Linux 目前只跑过自动测试，定时功能如有问题请告诉我们。
 
 ## 在 Telegram 使用
 

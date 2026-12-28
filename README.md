@@ -45,7 +45,7 @@ A quiz open for a day or less is counted from when it opens. A longer one is cou
 
 Setup connects Telegram, logs in to UTM and turns on automatic scans. Your password is sent only to UTM and is not saved.
 
-Scans run while your computer is on and you are signed in. Automatic running is used daily on Windows; the macOS and Linux versions have not been tried on real machines yet.
+Scans run while your computer is on and you are signed in. Automatic running is used daily on Windows; on macOS and Linux only the automated tests have been run, so please report problems with the schedule there.
 
 ## In Telegram
 

@@ -11,6 +11,10 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
         python: ["3.9", "3.14"]
+        exclude:
+          - {os: ubuntu-latest, python: "3.9"}  # not offered on Ubuntu 26.04
+        include:
+          - {os: ubuntu-24.04, python: "3.9"}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
