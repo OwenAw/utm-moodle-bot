@@ -1,0 +1,131 @@
+# UTM Moodle Bot
+
+English | [简体中文](README.zh-CN.md)
+
+Sends you a Telegram message when something changes on UTM e-learning. It runs on your own computer, needs only Python 3.9 or newer, and never submits or posts anything to Moodle.
+
+Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
+
+`/due` looks like this (made-up courses):
+
+> 📋 **Unfinished work** (3)
+>
+> 🔴 **Today, Mon 4 Jan**<br>
+> • Assignment 2<br>
+> &nbsp;&nbsp;&nbsp;midnight tonight, **7h left** · Advanced Calculus
+>
+> 🟡 **Fri 8 Jan** (in 4 days)<br>
+> • Lab report 3<br>
+> &nbsp;&nbsp;&nbsp;11:59 PM · Physics
+>
+> 🟢 **Thu 14 Jan** (in 10 days)<br>
+> • Research proposal<br>
+> &nbsp;&nbsp;&nbsp;5:00 PM · Science and Society
+
+## What it tells you
+
+- new or updated notes, activities, text notices and the text under section headings, with what the text says
+- new assignments, changed deadlines, and reminders 3 days and 1 day before, unless you have submitted
+- new or edited posts in Announcements forums
+- quizzes 3 days and 1 day away, unless you have finished one attempt, and changed quiz dates
+- a daily summary of unfinished work, if you want one
+- a new semester site, an expired login, or repeated failed scans
+
+A quiz open for a day or less is counted from when it opens. A longer one is counted from when it closes.
+
+## Set up
+
+1. Install [Python](https://www.python.org/downloads/) 3.9 or newer. On Windows, tick "Add python.exe to PATH".
+2. Download this project (**Code → Download ZIP**, then extract it) or clone it.
+3. Put the folder somewhere permanent, because the schedule remembers its location.
+4. Start the setup:
+
+   - **Windows:** double-click `setup.bat`.
+   - **macOS or Linux:** run `sh setup.sh`. Linux needs systemd.
+
+Setup connects Telegram, logs in to UTM and turns on automatic scans. Your password is sent only to UTM and is not saved.
+
+Scans run while your computer is on and you are signed in. Automatic running is used daily on Windows; the macOS and Linux versions have not been tried on real machines yet.
+
+## In Telegram
+
+These work if you turned on the listener (`python moodle_bot.py listener on`).
+
+| Send | To |
+|---|---|
+| `/due` | see unfinished work in the next 2 weeks |
+| `/scan` | check Moodle now |
+| `/mute name` | stop reminders for an assignment, quiz or whole course |
+| `/unmute name` | turn them back on |
+| `/muted` | list what is muted |
+| `/guide name` | how to do an assignment, how hard it is and how long it takes (PDF, see below) |
+| `/draft name` | write a study draft for an assignment (PDF, see below) |
+
+The bot answers only you.
+
+## On your computer
+
+Run these as `python moodle_bot.py <command>` in this folder.
+
+| Command | What it does |
+|---|---|
+| `due`, `scan`, `mute`, `unmute`, `muted` | same as in Telegram |
+| `list` | show everything the bot can see |
+| `digest 8` | send the daily summary at 8:00; `digest off` stops it |
+| `download` | save files you do not have; add `--dry-run` to see them first, `--course NAME` for one course, or `--videos off` to leave out videos |
+| `download --folder PATH` | choose where files go (default: `UTM Notes` in your home folder) |
+| `folder COURSE PATH` | use your own folder for a course; new files go into its `Moodle` subfolder |
+| `autodownload on` | save new files at every scan, and say in Telegram where they went |
+| `calendar` | get a private link that Google Calendar can subscribe to |
+| `schedule --hours 4` | change how often it scans (default: 2) |
+| `unschedule` | stop everything automatic |
+| `login` | log in again, for a new semester or an expired login |
+
+Downloads never overwrite a file. An updated file is saved separately, with its date in the name. In a folder you linked, files you already have are skipped, even if you renamed them.
+
+## Guides and study drafts (optional)
+
+Everything else works without this part, and the two commands are hidden if Claude Code is not installed. Both use Claude, arrive in Telegram as a PDF, and never submit anything. The PDF and its LaTeX source are also saved in the course's `AI Drafts` folder.
+
+- `/guide Assignment 2` helps you do it yourself: difficulty, estimated hours, what to revise, the steps, common mistakes and a plan until the deadline. It does not give the answers.
+- `/draft Assignment 2` writes a first version: how it read the questions, then worked steps, an outline or code, then what to check.
+
+On your computer, use `python moodle_bot.py guide Assignment 2` or `draft Assignment 2`.
+
+- Add what only you know after a `|`, for example `/draft Group Assignment 1 | we are group 1`. You can also ask for a language this way, such as `| in Chinese`. On your computer, use `--note "we are group 1"`.
+- It needs [Claude Code](https://claude.com/claude-code), installed and logged in, and uses your own Claude account. The assignment and up to 150 course files are made available to Claude, so what it reads is sent to Anthropic.
+- Claude can only read a temporary copy of those files. It cannot run commands, browse the web or change your files.
+- For PDFs over 10 pages it also needs [poppler](https://poppler.freedesktop.org) (`pdftoppm`). MiKTeX includes a suitable copy; TeX Live's does not work. The bot picks the right one if you have both.
+- The PDF needs LaTeX (`xelatex`), from [TeX Live](https://tug.org/texlive/) or [MiKTeX](https://miktex.org). Without it you get the LaTeX source. If the LaTeX has errors, Claude gets two tries to repair it.
+- Drafts and guides can be wrong, and the difficulty and hours are estimates. Check each step.
+- **Follow UTM's and your lecturer's rules on AI.** Handing in AI-written work as your own can be academic misconduct. Write the final version yourself.
+
+## New semester
+
+UTM uses a new site each semester. The bot checks daily and messages you when it appears; run `login` then. The old semester is checked for 4 more weeks.
+
+## Limits
+
+- Posts in ordinary discussion forums are not reported, because most are from students. A new forum is, with its description.
+- Items hidden or locked by the lecturer are reported when they open to you.
+- Google Calendar refreshes subscribed calendars on its own schedule, often once or twice a day.
+
+## Private files
+
+`data/` holds your Telegram token, Moodle token and scan history. Anyone with these tokens can use your bot or read your Moodle account, so never share or upload that folder, or paste its contents into a GitHub issue. If a token leaks, send `/revoke` to @BotFather for Telegram, and change your UTM password and ask UTM's e-learning support how to reset the Moodle token. Errors are written to `data/bot.log`, `data/listener.log` and `data/draft.log`.
+
+## Tests
+
+```sh
+python test_moodle_bot.py
+```
+
+They use a fake Moodle and a fake Telegram on your own computer. No account is needed.
+
+## Credits
+
+[utm-moodle-watch](https://github.com/dingzy53/utm-moodle-watch) by dingzy53 is a similar project with more features for Linux and AI agents. It inspired the announcement alerts and quiz reminders here. No code was copied from it.
+
+## Licence
+
+[MIT](LICENSE)

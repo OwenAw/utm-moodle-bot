@@ -1,0 +1,116 @@
+# UTM Moodle Bot
+
+[English](README.md) | 简体中文
+
+UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑上运行，只需要 Python 3.9 或更新版本，不会在 Moodle 上提交或发布任何东西。
+
+非官方项目，与 Universiti Teknologi Malaysia 没有关联，也未获其认可。
+
+## 它会通知什么
+
+- 新的或更新过的笔记、活动、文字通知，以及章节标题下的文字，并附上内容
+- 新作业、截止日期改动，以及截止前 3 天和 1 天的提醒（已提交的不提醒）
+- 公告区（Announcements）的新帖子和修改
+- 测验前 3 天和 1 天的提醒（已完成一次的不提醒），以及测验日期改动
+- 每天一次的未完成作业总结（可选）
+- 新学期网站上线、登录过期，或连续多次扫描失败
+
+开放时间不超过一天的测验按开始时间提醒，更长的按结束时间提醒。
+
+## 安装
+
+1. 安装 [Python](https://www.python.org/downloads/) 3.9 或更新版本。Windows 用户记得勾选 “Add python.exe to PATH”。
+2. 下载这个项目（**Code → Download ZIP**，然后解压），或用 Git clone。
+3. 把文件夹放到固定的位置，因为定时任务会记住它的路径。
+4. 开始设置：
+   - **Windows：** 双击 `setup.bat`。
+   - **macOS 或 Linux：** 运行 `sh setup.sh`。Linux 需要 systemd。
+
+设置过程会连接 Telegram、登录 UTM，并开启自动扫描。你的密码只会发送给 UTM，不会被保存。
+
+电脑开着并且已登录系统时才会扫描。自动运行功能每天在 Windows 上使用；macOS 和 Linux 版还没有在真实电脑上试过。
+
+## 在 Telegram 使用
+
+需要先开启监听程序（`python moodle_bot.py listener on`）。bot 只回复你本人。
+
+| 发送 | 作用 |
+|---|---|
+| `/due` | 查看未来两周没完成的作业和测验 |
+| `/scan` | 马上检查 Moodle |
+| `/mute 名称` | 停止某个作业、测验或整门课的提醒 |
+| `/unmute 名称` | 恢复提醒 |
+| `/muted` | 查看已静音的项目 |
+| `/guide 名称` | 作业指南：怎么做、多难、要多久（PDF，见下文） |
+| `/draft 名称` | 作业的学习草稿（PDF，见下文） |
+
+名称只需要输入一部分。
+
+## 在电脑上使用
+
+在这个文件夹里运行 `python moodle_bot.py <指令>`。
+
+| 指令 | 作用 |
+|---|---|
+| `due`、`scan`、`mute`、`unmute`、`muted` | 和 Telegram 里一样 |
+| `list` | 显示 bot 能看到的所有内容 |
+| `digest 8` | 每天 8:00 发送总结；`digest off` 关闭 |
+| `download` | 下载你还没有的文件；`--dry-run` 只预览，`--course 名称` 只下载一门课，`--videos off` 不下载视频 |
+| `download --folder 路径` | 选择保存位置（默认是用户文件夹里的 `UTM Notes`） |
+| `folder 课程 路径` | 使用你自己的课程文件夹，新文件会放进里面的 `Moodle` 子文件夹 |
+| `autodownload on` | 每次扫描时自动保存新文件，并在 Telegram 告诉你存在哪里 |
+| `calendar` | 取得可以在 Google Calendar 订阅的私人链接 |
+| `schedule --hours 4` | 更改扫描间隔（默认 2 小时） |
+| `unschedule` | 停止所有自动运行 |
+| `login` | 新学期或登录过期时重新登录 |
+
+下载不会覆盖任何文件。更新过的文件会另存一份，文件名加上日期。
+
+## 作业指南和草稿（可选）
+
+不使用这部分，其他功能照常运行。电脑没有安装 Claude Code 时，这两个指令不会显示。结果会以 PDF 发到 Telegram，PDF 和 LaTeX 源文件也会保存在课程的 `AI Drafts` 文件夹。bot 不会帮你提交。
+
+- `/guide Assignment 2` 帮你自己完成：难度、预计时间、要复习什么、步骤、常见错误，以及到截止日的计划。不会给答案。
+- `/draft Assignment 2` 写出第一版：它读到的题目、逐步解法、大纲或代码，以及要核对的地方。
+
+说明：
+
+- 可以在 `|` 后面补充资料或指定语言，例如 `/guide Assignment 2 | 用中文`。
+- 需要安装并登录 [Claude Code](https://claude.com/claude-code)，使用你自己的 Claude 账号。Claude 可以读取作业和最多 150 个课程文件，它读到的内容会发送给 Anthropic。
+- Claude 只能读取这些文件的临时副本，不能运行指令、上网或修改你的文件。
+- 超过 10 页的 PDF 需要 [poppler](https://poppler.freedesktop.org)（`pdftoppm`）。MiKTeX 自带可用的版本，TeX Live 的不能用。
+- 生成 PDF 需要 LaTeX（`xelatex`），可安装 [TeX Live](https://tug.org/texlive/) 或 [MiKTeX](https://miktex.org)。没有的话会收到 LaTeX 源文件。
+- 内容可能有错，难度和时间只是估计，每一步都要核对。
+- **请遵守 UTM 和讲师对 AI 的规定。** 把 AI 写的内容当成自己的作业提交，可能构成学术不端。最后的版本请自己写。
+
+## 新学期
+
+UTM 每个学期使用新的网站。bot 每天检查一次，新网站上线时会通知你，到时运行 `login`。旧学期会继续检查 4 周。
+
+## 限制
+
+- 不会通知普通讨论区的帖子，因为大多是同学发的。新开的讨论区会通知，并附上说明。
+- 讲师隐藏或锁定的内容，要等开放给你之后才会通知。
+- Google Calendar 按自己的时间刷新订阅，通常一天一两次。
+
+## 私人文件
+
+`data/` 里有你的 Telegram token、Moodle token 和扫描记录。拿到 token 的人可以使用你的 bot 或读取你的 Moodle 账号，所以不要分享或上传这个文件夹，也不要把里面的内容贴到 GitHub issue。如果 token 泄露，Telegram 的可以向 @BotFather 发送 `/revoke` 作废；Moodle 的请更改 UTM 密码，并向 UTM e-learning 支持人员查询如何重设 token。
+
+错误记录在 `data/bot.log`、`data/listener.log` 和 `data/draft.log`。
+
+## 测试
+
+```sh
+python test_moodle_bot.py
+```
+
+测试使用电脑上的假 Moodle 和假 Telegram，不需要任何账号。
+
+## 致谢
+
+[utm-moodle-watch](https://github.com/dingzy53/utm-moodle-watch)（作者 dingzy53）是一个类似的项目，有更多适合 Linux 和 AI agent 的功能。这里的公告通知和测验提醒受到了它的启发，没有复制它的代码。
+
+## Licence
+
+[MIT](LICENSE)
