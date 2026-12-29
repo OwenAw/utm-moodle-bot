@@ -694,7 +694,7 @@ def optional(what, fetch, *args, problems=None):
     try:
         result = fetch(*args)
         if problems is not None:
-            problems[what] = None
+            problems.setdefault(what, None)     # another semester may have failed
         return result
     except MoodleError as e:
         if e.code == "invalidtoken":
