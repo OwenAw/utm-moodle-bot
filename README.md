@@ -58,10 +58,13 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 | `/mute name` | stop reminders for an assignment, quiz or whole course |
 | `/unmute name` | turn them back on |
 | `/muted` | list what is muted |
+| `/settings` | see your settings |
+| `/videos on` or `off` | include or leave out videos in downloads |
+| `/autodownload on` or `off` | save new files at every scan |
 | `/guide name` | how to do an assignment, how hard it is and how long it takes (PDF, see below) |
 | `/draft name` | write a study draft for an assignment (PDF, see below) |
 
-The bot answers only you.
+The bot answers only you. `/scan` runs in the background, so other commands keep working while it checks Moodle and saves files. A changed download setting applies from the next file.
 
 ## On your computer
 

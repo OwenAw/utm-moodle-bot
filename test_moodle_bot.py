@@ -583,6 +583,80 @@ class BotTest(unittest.TestCase):
         FAKE.moodle_error = "invalidtoken"
         self.assertIn("❗", self.ask("/due"))
 
+    def test_scan_from_telegram_runs_in_the_background(self):
+        with mock.patch.object(bot.subprocess, "Popen") as start:
+            self.assertIn("Checking Moodle", self.ask("/scan"))
+        self.assertEqual(start.call_args[0][0][-2:], ["scan", "--telegram"])
+        self.assertEqual(FAKE.file_requests, [])
+
+    def background_scan(self):
+        with mock.patch.object(bot, "setup_logging"):
+            return bot.main(["scan", "--telegram"])
+
+    def test_background_scan_reports_before_downloading(self):
+        self.prepare_files()
+        self.assertEqual(self.background_scan(), 0)
+        done = next(i for i, t in enumerate(FAKE.sent) if "Moodle checked" in t)
+        saved = next(i for i, t in enumerate(FAKE.sent) if "Saved 1 file" in t)
+        self.assertLess(done, saved)
+        FAKE.sent.clear()
+        self.set_config(auto_download=False)
+        self.assertEqual(self.background_scan(), 0)
+        self.assertEqual(FAKE.sent, ["✅ Moodle checked. Nothing new."])
+
+    def test_background_scan_reports_problems(self):
+        with bot.closing(bot.sqlite3.connect(bot.DATA / "lock.db")) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.background_scan(), 1)
+        self.assertIn("already running", FAKE.sent[-1])
+        with mock.patch.object(bot, "scan", side_effect=ValueError("secret detail")):
+            self.assertEqual(self.background_scan(), 1)
+        self.assertIn("Something went wrong", FAKE.sent[-1])
+        self.assertNotIn("secret detail", FAKE.sent[-1])
+
+    def test_settings_from_telegram(self):
+        self.assertIn("Videos: <b>on</b>", self.ask("/settings"))
+        self.assertIn("Videos: <b>off</b>", self.ask("/videos off"))
+        self.assertIs(bot.load_config()["download_videos"], False)
+        self.assertIn("downloads: <b>on</b>", self.ask("/autodownload ON"))
+        self.assertIs(bot.load_config()["auto_download"], True)
+        before = bot.load_config()
+        self.assertIn("/videos on", self.ask("/videos maybe"))
+        self.assertEqual(self.ask("/videos on", chat=999), "")
+        self.assertEqual(bot.load_config(), before)
+
+    def test_switches_keep_changes_made_on_the_computer(self):
+        old = bot.load_config()
+        self.set_config(download_folder="/new")
+        bot.answer(old, "/videos off")
+        self.assertEqual(bot.load_config()["download_folder"], "/new")
+
+    def test_settings_apply_during_a_download(self):
+        for change, expected in (({"download_videos": False}, ["a.pdf", "c.pdf"]), ({"auto_download": False}, ["a.pdf"])):
+            with self.subTest(change), tempfile.TemporaryDirectory() as folder:
+                self.set_config(auto_download=True, download_videos=True, download_folder=folder)
+                url = bot.HOME + "/26271/webservice/pluginfile.php/1/a"
+                files = [({"id": 1, "fullname": "C"}, "S", 77, {"filename": n, "filesize": 9, "timemodified": 1,
+                         "fileurl": url}) for n in ("a.pdf", "b.mp4", "c.pdf")]
+                real = bot.fetch_file
+
+                def fetch(*a):
+                    real(*a)
+                    self.set_config(**change)
+                cfg = bot.load_config()
+                with bot.closing(bot.Store()) as store, mock.patch.object(bot, "fetch_file", fetch):
+                    store.db.execute("DELETE FROM seen")
+                    saved, _ = bot.download_files(store, "26271", cfg["sites"]["26271"], cfg, files, 60)
+                self.assertEqual([p.name for p in saved], expected)
+
+    def test_busy_database_is_reported(self):
+        with mock.patch.object(bot, "mute", side_effect=bot.sqlite3.OperationalError("database is locked")):
+            self.assertIn("Try again in a minute", self.ask("/mute x"))
+
+    def test_config_survives_a_brief_windows_lock(self):
+        tries = mock.Mock(side_effect=[PermissionError, PermissionError, "ok"])
+        self.assertEqual(bot.patiently(tries), "ok")
+
     def test_long_replies_are_split(self):
         parts = bot.split_lines("\n".join(["<b>" + "x" * 90 + "</b>"] * 200))
         self.assertGreater(len(parts), 1)

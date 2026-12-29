@@ -177,16 +177,26 @@ def private_folder():
         DATA.chmod(0o700)
 
 
+def patiently(action):
+    """Windows briefly refuses a file that another process is replacing or reading, so try again."""
+    for _ in range(20):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
+
+
 def load_config():
     path = DATA / "config.json"
-    return json.loads(path.read_text("utf-8")) if path.exists() else {"sites": {}}
+    return json.loads(patiently(lambda: path.read_text("utf-8"))) if path.exists() else {"sites": {}}
 
 
 def save_config(cfg):
     private_folder()
     tmp = DATA / "config.tmp"
     tmp.write_text(json.dumps(cfg, indent=2), "utf-8")
-    tmp.replace(DATA / "config.json")
+    patiently(lambda: tmp.replace(DATA / "config.json"))
 
 
 class Store:
@@ -1018,12 +1028,18 @@ def already_there(index, filename, size):
 def download_files(store, code, site, cfg, files, seconds=None, dry_run=False):
     """Save files the user does not have yet. Existing files are never overwritten.
 
+    With a time limit (automatic downloads), settings changed meanwhile apply from the next file.
     Returns (paths saved, number failed)."""
     started, saved, failed, indexes = time.time(), [], 0, {}
     for course, section, cmid, f in files:
         if seconds and time.time() - started > seconds:
             log.info("Download time is up; the rest continues at the next scan")
             break
+        if seconds:
+            cfg = load_config()
+            if not cfg.get("auto_download"):
+                log.info("Automatic downloads were turned off")
+                break
         filename, size = str(f.get("filename")), f.get("filesize") or 0
         stamp = [f.get("timemodified") or 0, size]
         inner = [x for x in (f.get("filepath") or "/").split("/") if x]
@@ -1479,10 +1495,7 @@ def start_document(cfg, kind, text):
     course, a, problem = find_assignment(cfg["sites"][code], text, kind)
     if problem:
         return problem
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), kind, f"assign:{a['id']}", "--telegram",
-                      f"--note={note.strip()}"],
-                     cwd=Path(__file__).resolve().parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    start_background(kind, f"assign:{a['id']}", "--telegram", f"--note={note.strip()}")
     return (f"✍️ {KINDS[kind]['doing']} <b>{esc(a['name'])}</b>. This usually takes several minutes, and I will send "
             "you the PDF here.\nThe questions and your course notes are sent to Claude.")
 
@@ -1560,7 +1573,7 @@ def check_semester(store, cfg, now):
     store.commit()
 
 
-def scan(now=None):
+def scan(now=None, telegram_reply=False):
     now = int(now or time.time())
     cfg = load_config()
     if "telegram" not in cfg:
@@ -1604,6 +1617,11 @@ def scan(now=None):
             store.rollback()
             log.warning("Morning summary: %s", e)
         sent = store.flush(cfg)
+        if telegram_reply and ok:
+            reply = "✅ Moodle checked. Anything new was sent above." if sent else "✅ Moodle checked. Nothing new."
+            if cfg.get("auto_download"):
+                reply += "\n💾 Saving any new files now. You can keep using the bot."
+            tell_owner(cfg, reply)
         if cfg.get("auto_download"):        # last, so slow downloads never delay messages
             for code, site, files in downloads:
                 saved, _ = download_files(store, code, site, cfg, files, AUTO_DOWNLOAD_SECONDS)
@@ -1685,15 +1703,34 @@ def cmd_list(_):
             print(f"  [ASSIGNMENT] {plain(a['name'])} | due: {due_text(a.get('duedate') or 0, now)}")
 
 
-def cmd_scan(_):
+def tell_owner(cfg, text):
+    """Send a reply that is not worth failing or repeating a scan for."""
+    try:
+        send(cfg, text)
+    except BotError as e:
+        log.error("Reply not sent: %s", e)
+
+
+def cmd_scan(args):
+    if not getattr(args, "telegram", False):
+        return run_scan()
+    try:
+        run_scan(telegram_reply=True)
+    except Exception as e:
+        reason = str(e) if isinstance(e, BotError) else "Something went wrong. See data/bot.log on your PC."
+        tell_owner(need_setup(), f"❗ {esc(reason)}")
+        raise
+
+
+def run_scan(telegram_reply=False):
     private_folder()
     # An exclusive lock, released automatically even if the bot crashes.
     with closing(sqlite3.connect(DATA / "lock.db", timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
-            raise BotError("Another scan is already running. Try again in a minute") from None
-        if not scan():
+            raise BotError("Another scan or download is already running. Try again in a few minutes") from None
+        if not scan(telegram_reply=telegram_reply):
             raise BotError("The scan had errors; see above or data/bot.log")
 
 
@@ -1831,7 +1868,10 @@ HELP = """<b>UTM Moodle bot</b>
 /scan - check Moodle now
 /mute name - stop reminders for an item
 /unmute name - turn them back on
-/muted - list muted items"""
+/muted - list muted items
+/settings - see your settings
+/videos on or off - download videos
+/autodownload on or off - save new files at every scan"""
 CLAUDE_HELP = """
 /guide name - how to do it, how hard and how long (PDF)
 /draft name - write a study draft (PDF)
@@ -1843,19 +1883,56 @@ def command_menu():
     if shutil.which("claude"):
         menu["guide"] = "How to do an assignment, how hard and how long"
         menu["draft"] = "Study draft for an assignment"
-    menu.update(muted="Muted items", help="All commands")
+    menu.update(muted="Muted items", settings="See and change settings", help="All commands")
     return [{"command": name, "description": text} for name, text in menu.items()]
+
+
+def start_background(*arguments):
+    """Run a bot command in a separate process, so the listener keeps answering."""
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *arguments],
+                     cwd=Path(__file__).resolve().parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+
+
+def settings_report(cfg):
+    auto, videos = cfg.get("auto_download", False), cfg.get("download_videos", True)
+    hours, digest_hour = cfg.get("scan_hours"), cfg.get("digest_hour")
+    linked = len(cfg.get("course_folders", {}).get(max(cfg["sites"]), {}))
+    lines = ["⚙️ <b>Settings</b>",
+             f"💾 Automatic downloads: <b>{'on' if auto else 'off'}</b> - /autodownload {'off' if auto else 'on'}",
+             f"🎬 Videos: <b>{'on' if videos else 'off'}</b> - /videos {'off' if videos else 'on'}",
+             f"📁 Files go to: {esc(str(download_folder(cfg)))}"]
+    if linked:
+        lines.append(f"   ({linked} course(s) use a folder of their own)")
+    lines += [f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}",
+              f"📋 Daily summary: {'off' if digest_hour is None else f'{digest_hour}:00'}",
+              "The folder, scan and summary can be changed on your computer."]
+    return "\n".join(lines)
+
+
+SWITCHES = {"/videos": "download_videos", "/autodownload": "auto_download"}
+
+
+def change_switch(command, state):
+    cfg, state = load_config(), state.strip().lower()   # read again: it may have changed since the last command
+    if state not in ("on", "off"):
+        return f"Send <code>{command} on</code> or <code>{command} off</code>.\n\n{settings_report(cfg)}"
+    cfg[SWITCHES[command]] = state == "on"
+    save_config(cfg)
+    note = "\n\nA file that is being downloaded right now will still finish." if state == "off" else ""
+    return f"✅ Saved.\n\n{settings_report(cfg)}{note}"
 
 
 def answer(cfg, text):
     command, _, rest = text.strip().partition(" ")
     command, now = command.split("@")[0].lower(), int(time.time())
     if command == "/scan":
-        try:
-            cmd_scan(None)
-        except BotError as e:
-            return f"❗ {esc(str(e))}"
-        return "✅ Scan finished. Anything new was sent above."
+        start_background("scan", "--telegram")
+        return "🔍 Checking Moodle. I will tell you when it is done."
+    if command == "/settings":
+        return settings_report(load_config())
+    if command in SWITCHES:
+        return change_switch(command, rest)
     if command in ("/draft", "/guide"):
         return start_document(cfg, command[1:], rest)
     with closing(Store()) as store:
@@ -1880,6 +1957,9 @@ def handle_updates(cfg, updates):
             reply = answer(cfg, message["text"])
         except BotError as e:
             reply = f"❗ {esc(str(e))}"
+        except sqlite3.OperationalError as e:
+            log.warning("Database: %s", e)
+            reply = "⏳ A scan is saving its results. Try again in a minute."
         except Exception:
             log.exception("Could not answer a command")
             reply = "❗ Something went wrong. See data/listener.log on your PC."
@@ -2127,6 +2207,7 @@ def main(argv=None):
     }
     options = {name: sub.add_parser(name, help=text) for name, (_, text) in commands.items()}
     options["login"].add_argument("--semester", help="5-digit code, such as 26271")
+    options["scan"].add_argument("--telegram", action="store_true", help="also report the result in Telegram")
     options["due"].add_argument("--days", type=int, default=DUE_DAYS)
     options["mute"].add_argument("name", nargs="+", help="part of the name, or an id such as assign:12")
     options["unmute"].add_argument("name", nargs="+")
