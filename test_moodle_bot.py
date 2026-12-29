@@ -433,8 +433,31 @@ class BotTest(unittest.TestCase):
             out = [self.scan() for _ in range(3)]
             self.assertIn("notes in Physics", out[2])
             self.ask("/mute course:2")
-            self.scan()
+            self.assertEqual(self.scan(), "")        # muted, not "working again"
             self.assertNotIn("Physics", self.ask("/status"))
+
+    def test_unchecked_part_is_not_called_working(self):
+        one, every = "mod_forum_get_forum_discussions", "mod_forum_get_forums_by_courses"
+        FAKE.forums = [{"id": 3, "cmid": 103, "course": 1, "type": "news", "name": "News", "intro": ""}]
+        FAKE.posts = {3: []}
+        self.scan()
+        FAKE.broken = {one}
+        self.assertIn("announcements in Maths", [self.scan() for _ in range(3)][2])
+        FAKE.broken = {one, every}
+        self.assertEqual(self.scan(), "")
+        self.assertIn("announcements in Maths", self.ask("/status"))
+        FAKE.broken = {one}
+        self.assertEqual(self.scan(), "")
+        FAKE.broken = set()
+        self.assertIn("Working again", self.scan())
+
+    def test_empty_summary_is_sent_if_it_may_be_incomplete(self):
+        self.scan()
+        self.set_config(digest_hour=0)
+        FAKE.assignments[1] = []
+        self.assertEqual(self.scan(NOW + D), "")
+        FAKE.broken = {"mod_quiz_get_quizzes_by_courses"}
+        self.assertIn("may be incomplete", self.scan(NOW + 2 * D))
 
     def test_status(self):
         with mock.patch.object(bot.time, "time", return_value=NOW + 25 * 60):

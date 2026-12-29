@@ -690,9 +690,12 @@ def get_assignments(site, courses):
 def optional(what, fetch, *args, problems=None):
     """Extras must not stop notes and assignments from being checked.
 
-    A failure returns None and is added to problems as {what: reason}."""
+    A failure returns None. problems gets {what: reason}, or {what: None} if it could be read."""
     try:
-        return fetch(*args)
+        result = fetch(*args)
+        if problems is not None:
+            problems[what] = None
+        return result
     except MoodleError as e:
         if e.code == "invalidtoken":
             raise
@@ -727,7 +730,8 @@ def get_quizzes(site, courses):
 def scan_site(store, code, site, now, problems=None):
     """Compare one semester site with the saved state and queue messages.
 
-    Returns the course files it saw, for automatic downloads. Parts that could not be read go in problems."""
+    Returns the course files it saw, for automatic downloads. problems gets {part: reason}, where the
+    reason is None if the part could be read and "" if it could not be checked. Muted courses are left out."""
     problems = {} if problems is None else problems
     files = []
     courses = get_courses(site)
@@ -738,16 +742,20 @@ def scan_site(store, code, site, now, problems=None):
     welcome = store.get(f"{code}:welcomed") is None
     failed = 0
     for course in courses:
+        muted = is_muted(store, code, "course", course["id"])
+        notes, news = (f"{part} in {course_name(course)}" for part in ("notes", "announcements"))
         try:
             sections = moodle(site, "core_course_get_contents", courseid=course["id"])
+            if not muted:
+                problems[notes] = None
         except MoodleError as e:
             if e.code == "invalidtoken":
                 raise
             log.warning("Skipped course %s: %s", course["id"], e)
             failed += 1
             sections = None
-            if not is_muted(store, code, "course", course["id"]):
-                problems[f"notes in {course_name(course)}"] = str(e)
+            if not muted:
+                problems[notes] = str(e)
         title = course.get("fullname") or course.get("shortname") or "Course"
         is_new = store.get(f"{code}:base:content:{course['id']}") is None
         events = []
@@ -763,16 +771,17 @@ def scan_site(store, code, site, now, problems=None):
             events += check_assignments(store, code, site, course["id"], found, now)
             events += check_reminders(store, code, site, found, now)
         if forums is not None:
-            muted = is_muted(store, code, "course", course["id"])
-            posts = optional(f"announcements in {course_name(course)}", get_posts, site,
+            posts = optional(news, get_posts, site,
                              [f for f in forums if f["course"] == course["id"]],
                              problems=None if muted else problems)
             if posts is not None:
                 events += check_announcements(store, code, site, course["id"], posts, now)
+        elif not muted:
+            problems[news] = ""
         if quizzes is not None:
             events += check_quizzes(store, code, site, course["id"],
                                     [q for q in quizzes if q["course"] == course["id"]], now)
-        if is_muted(store, code, "course", course["id"]):
+        if muted:
             continue
         for message in batch(title, events):
             store.queue(message)
@@ -858,10 +867,11 @@ def due_items(store, code, site, now, days, problems=None):
 
 
 def due_report(store, cfg, now, days, title):
-    """Return (message, number of items)."""
+    """Return (message, number of items). The number is None if nothing was found but not all could be read."""
     items, problems = [], {}
     for code, site in active_sites(cfg, now).items():
         items += due_items(store, code, site, now, days, problems)
+    unread = [what for what, reason in problems.items() if reason]
     items.sort(key=lambda i: i["at"])
     today = datetime.fromtimestamp(now, MYT).date()
     days_shown, entries = {}, {}
@@ -898,11 +908,11 @@ def due_report(store, cfg, now, days, title):
         for e in rows:
             more = "".join(f" + {link(u, f'copy {n}')}" for n, u in enumerate(e["urls"][1:], 2))
             lines += [f"• {link(e['urls'][0], esc(e['name'], 90))}{more}", f"   {e['detail']}"]
-    if problems:
-        lines += ["", f"⚠️ Moodle did not show {esc(', '.join(problems))}, so this list may be incomplete."]
+    if unread:
+        lines += ["", f"⚠️ Moodle did not show {esc(', '.join(unread))}, so this list may be incomplete."]
     elif not items:
         lines.append(f"Nothing unfinished in the next {days} days. 🎉")
-    return "\n".join(lines), len(items)
+    return "\n".join(lines), len(items) or (None if unread else 0)
 
 
 def find_items(site, text):
@@ -964,7 +974,7 @@ def queue_digest(store, cfg, now):
     if hour is None or local.hour < hour or store.get("digest_day") == day:
         return
     text, count = due_report(store, cfg, now, DIGEST_DAYS, "☀️ Your UTM deadlines")
-    if count:
+    if count != 0:
         for part in split_lines(text):
             store.queue(part)
     store.set("digest_day", day)
@@ -1602,11 +1612,15 @@ def track_parts(store, code, problems, now):
     key = f"{code}:parts"
     old, new = store.get(key) or {}, {}
     for what, reason in problems.items():
+        if reason == "" and what in old:
+            new[what] = old[what]       # not checked this time, so nothing is known to have changed
+        if not reason:
+            continue
         part = {"count": 0, "since": now, "told": False, **old.get(what, {}), "reason": reason[:200]}
         part["count"] += 1
         new[what] = part
     bad = [w for w, p in new.items() if p["count"] >= FAILURES_BEFORE_ALERT and not p["told"]]
-    good = [w for w, p in old.items() if p["told"] and w not in new]
+    good = [w for w, p in old.items() if p["told"] and w in problems and problems[w] is None]
     if bad:
         lines = [f"⚠️ <b>Part of Moodle could not be read</b> in the last {FAILURES_BEFORE_ALERT} scans:"]
         lines += [f"• {esc(w)}" for w in bad]
