@@ -281,15 +281,19 @@ def excerpt(text, limit=700):
     return html.escape(text if len(text) <= limit else text[:limit - 1].rstrip() + "…")
 
 
-def post_links(text, limit=5):
-    """Web links inside a post, such as Google Meet or Drive addresses."""
+def web_links(text):
+    """Web links inside a post, such as Google Meet or Drive addresses, as {address: label}."""
     found = {}
     for url, label in re.findall(r"<a\s[^>]*?href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", text or "", re.S | re.I):
         url = html.unescape(url).strip()
         if re.match(r"https?://", url, re.I) and "token=" not in url and len(url) <= 500:
             url = url.replace("/webservice/pluginfile.php/", "/pluginfile.php/")
-            found.setdefault(url, "🔗 " + link(url, esc(label, 80) or "Link"))
-    return list(found.values())[:limit]
+            found.setdefault(url, label)
+    return found
+
+
+def post_links(text, limit=5):
+    return ["🔗 " + link(url, esc(label, 80) or "Link") for url, label in list(web_links(text).items())[:limit]]
 
 
 def post_body(text):
@@ -1494,10 +1498,13 @@ def write_document(kind, cfg, code, course, a, note=""):
         brief = work / "assignment"
         brief.mkdir(parents=True)
         due = when(a["duedate"]) if a.get("duedate") else "not set"
+        # All of it, as plain text: the short version is only for Telegram messages.
+        intro = a.get("intro") or ""
+        links = "".join(f"\nLink: {plain(label)} {url}" for url, label in web_links(intro).items())
         (brief / "moodle-page.txt").write_text(
             f"Course: {plain(course['fullname'])}\nAssignment: {plain(a['name'])}\nDue: {due}\n"
             f"Today: {when(time.time())}\n\n"
-            f"{post_body(a.get('intro') or '')}\n", "utf-8")
+            f"{readable(intro)}\n{links}\n", "utf-8")
         if note:
             (brief / "student-note.txt").write_text(note, "utf-8")
         for n, f in enumerate(a.get("introattachments") or [], 1):

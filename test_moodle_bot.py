@@ -1202,6 +1202,18 @@ class BotTest(unittest.TestCase):
         bot.save_config(bot.load_config())
         self.assertEqual(bot.DATA.stat().st_mode & 0o777, 0o700)
 
+    def test_claude_gets_the_full_instructions(self):
+        FAKE.assignments[1][0]["intro"] = (
+            "<p>Show that x &lt; y &amp; z.</p>" + "<p>Explain every step.</p>" * 200 + "<p>Maximum 8 pages.</p>"
+            + "".join(f'<a href="https://example.com/{n}?a=1&amp;b=2">Data {n}</a>' for n in range(8)))
+        for kind in ("draft", "guide"):
+            page = self.draft("assign:5", kind=kind)[1]["files"]["assignment/moodle-page.txt"].decode()
+            self.assertIn("Show that x < y & z.", page)
+            self.assertEqual(page.count("Explain every step."), 200)
+            self.assertIn("Maximum 8 pages.", page)
+            self.assertIn("Link: Data 7 https://example.com/7?a=1&b=2", page)
+            self.assertNotIn("<a", page)
+
     def test_draft_command_from_telegram(self):
         FAKE.assignments[1] += [Fake.assignment(6, "Old work 2", 4_000_000_000)]
         cfg = bot.load_config()
