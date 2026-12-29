@@ -177,16 +177,26 @@ def private_folder():
         DATA.chmod(0o700)
 
 
+def patiently(action):
+    """Windows briefly refuses a file that another process is replacing or reading, so try again."""
+    for _ in range(20):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
+
+
 def load_config():
     path = DATA / "config.json"
-    return json.loads(path.read_text("utf-8")) if path.exists() else {"sites": {}}
+    return json.loads(patiently(lambda: path.read_text("utf-8"))) if path.exists() else {"sites": {}}
 
 
 def save_config(cfg):
     private_folder()
     tmp = DATA / "config.tmp"
     tmp.write_text(json.dumps(cfg, indent=2), "utf-8")
-    tmp.replace(DATA / "config.json")
+    patiently(lambda: tmp.replace(DATA / "config.json"))
 
 
 class Store:
@@ -305,6 +315,15 @@ def time_left(seconds):
     if hours:
         return f"{hours}h left"
     return f"{max(1, int(seconds // 60))} min left"
+
+
+def ago(seconds):
+    minutes = max(0, int(seconds // 60))
+    if minutes < 60:
+        return f"{minutes} min ago" if minutes else "just now"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h ago"
+    return f"{minutes // (24 * 60)} days ago"
 
 
 def due_text(due, now):
@@ -471,11 +490,13 @@ def check_assignments(store, prefix, site, course_id, assignments, now):
         due, cutoff = a.get("duedate") or 0, a.get("cutoffdate") or 0
         new = {"due": due, "cutoff": cutoff,
                "files": file_map(a.get("introattachments")),
-               "text": digest(a["intro"]) if "intro" in a else None}
+               "text": digest(a["intro"]) if "intro" in a else None,
+               "body": readable(a["intro"]) if "intro" in a else None}
         if old == new:
             continue
         store.set(key, new)
-        if first_time:
+        if first_time or old and all(old.get(k) == new[k] for k in ("due", "cutoff", "files", "text")):
+            # The second case was saved by an older version, which did not keep the instructions.
             continue
         name = f"<b>{esc(a['name'])}</b>"
         open_link = link(f"{site['url']}/mod/assign/view.php?id={a['cmid']}")
@@ -500,7 +521,8 @@ def check_assignments(store, prefix, site, course_id, assignments, now):
                 lines.append(f"Final cut-off now: {when(cutoff) if cutoff else 'none'}")
             lines += file_changes(old["files"], new["files"])
             if None not in (old["text"], new["text"]) and old["text"] != new["text"]:
-                lines.append("• Instructions changed")
+                lines += ["📋 <b>Instructions changed</b>"] + notice_changes(old.get("body"), a["intro"])
+                lines += post_links(a["intro"])
             if not lines:
                 continue
             title = "⚠️ Deadline changed" if old["due"] != due else "✏️ Assignment updated"
@@ -665,16 +687,24 @@ def get_assignments(site, courses):
     return {c["id"]: c["assignments"] for c in data.get("courses", [])}
 
 
-def optional(what, fetch, *args):
-    """Extras must not stop notes and assignments from being checked."""
+def optional(what, fetch, *args, problems=None):
+    """Extras must not stop notes and assignments from being checked.
+
+    A failure returns None. problems gets {what: reason}, or {what: None} if it could be read."""
     try:
-        return fetch(*args)
+        result = fetch(*args)
+        if problems is not None:
+            problems[what] = None
+        return result
     except MoodleError as e:
         if e.code == "invalidtoken":
             raise
-        log.warning("Skipped %s: %s", what, e)
+        reason = str(e)
     except BotError as e:
-        log.warning("Skipped %s: %s", what, e)
+        reason = str(e)
+    log.warning("Skipped %s: %s", what, reason)
+    if problems is not None:
+        problems[what] = reason
     return None
 
 
@@ -697,27 +727,35 @@ def get_quizzes(site, courses):
     return data["quizzes"]
 
 
-def scan_site(store, code, site, now):
+def scan_site(store, code, site, now, problems=None):
     """Compare one semester site with the saved state and queue messages.
 
-    Returns the course files it saw, for automatic downloads."""
+    Returns the course files it saw, for automatic downloads. problems gets {part: reason}, where the
+    reason is None if the part could be read and "" if it could not be checked. Muted courses are left out."""
+    problems = {} if problems is None else problems
     files = []
     courses = get_courses(site)
     assignments = get_assignments(site, courses)
-    forums = optional("forums", get_forums, site, courses) if courses else []
-    quizzes = optional("quizzes", get_quizzes, site, courses) if courses else []
+    forums = optional("announcements", get_forums, site, courses, problems=problems) if courses else []
+    quizzes = optional("quizzes", get_quizzes, site, courses, problems=problems) if courses else []
     forum_text = {f["cmid"]: f.get("intro") for f in forums or []}
     welcome = store.get(f"{code}:welcomed") is None
     failed = 0
     for course in courses:
+        muted = is_muted(store, code, "course", course["id"])
+        notes, news = (f"{part} in {course_name(course)}" for part in ("notes", "announcements"))
         try:
             sections = moodle(site, "core_course_get_contents", courseid=course["id"])
+            if not muted:
+                problems[notes] = None
         except MoodleError as e:
             if e.code == "invalidtoken":
                 raise
             log.warning("Skipped course %s: %s", course["id"], e)
             failed += 1
             sections = None
+            if not muted:
+                problems[notes] = str(e)
         title = course.get("fullname") or course.get("shortname") or "Course"
         is_new = store.get(f"{code}:base:content:{course['id']}") is None
         events = []
@@ -733,14 +771,17 @@ def scan_site(store, code, site, now):
             events += check_assignments(store, code, site, course["id"], found, now)
             events += check_reminders(store, code, site, found, now)
         if forums is not None:
-            posts = optional("announcements", get_posts, site,
-                             [f for f in forums if f["course"] == course["id"]])
+            posts = optional(news, get_posts, site,
+                             [f for f in forums if f["course"] == course["id"]],
+                             problems=None if muted else problems)
             if posts is not None:
                 events += check_announcements(store, code, site, course["id"], posts, now)
+        elif not muted:
+            problems[news] = ""
         if quizzes is not None:
             events += check_quizzes(store, code, site, course["id"],
                                     [q for q in quizzes if q["course"] == course["id"]], now)
-        if is_muted(store, code, "course", course["id"]):
+        if muted:
             continue
         for message in batch(title, events):
             store.queue(message)
@@ -765,10 +806,10 @@ def active_sites(cfg, now):
             if not (site.get("retire_at") and now > site["retire_at"])}
 
 
-def fetch_work(site):
+def fetch_work(site, problems=None):
     courses = get_courses(site)
     assignments = get_assignments(site, courses)
-    quizzes = (optional("quizzes", get_quizzes, site, courses) or []) if courses else []
+    quizzes = (optional("quizzes", get_quizzes, site, courses, problems=problems) or []) if courses else []
     return courses, assignments, quizzes
 
 
@@ -792,9 +833,9 @@ def short_title(name, course):
     return name.capitalize() if name.isupper() and len(name) > 20 else name
 
 
-def due_items(store, code, site, now, days):
+def due_items(store, code, site, now, days, problems=None):
     """Unfinished assignments and quizzes, soonest first."""
-    courses, assignments, quizzes = fetch_work(site)
+    courses, assignments, quizzes = fetch_work(site, problems)
     items = []
     for course in courses:
         if is_muted(store, code, "course", course["id"]):
@@ -826,10 +867,11 @@ def due_items(store, code, site, now, days):
 
 
 def due_report(store, cfg, now, days, title):
-    """Return (message, number of items)."""
-    items = []
+    """Return (message, number of items). The number is None if nothing was found but not all could be read."""
+    items, problems = [], {}
     for code, site in active_sites(cfg, now).items():
-        items += due_items(store, code, site, now, days)
+        items += due_items(store, code, site, now, days, problems)
+    unread = [what for what, reason in problems.items() if reason]
     items.sort(key=lambda i: i["at"])
     today = datetime.fromtimestamp(now, MYT).date()
     days_shown, entries = {}, {}
@@ -866,9 +908,11 @@ def due_report(store, cfg, now, days, title):
         for e in rows:
             more = "".join(f" + {link(u, f'copy {n}')}" for n, u in enumerate(e["urls"][1:], 2))
             lines += [f"• {link(e['urls'][0], esc(e['name'], 90))}{more}", f"   {e['detail']}"]
-    if not items:
+    if unread:
+        lines += ["", f"⚠️ Moodle did not show {esc(', '.join(unread))}, so this list may be incomplete."]
+    elif not items:
         lines.append(f"Nothing unfinished in the next {days} days. 🎉")
-    return "\n".join(lines), len(items)
+    return "\n".join(lines), len(items) or (None if unread else 0)
 
 
 def find_items(site, text):
@@ -930,7 +974,7 @@ def queue_digest(store, cfg, now):
     if hour is None or local.hour < hour or store.get("digest_day") == day:
         return
     text, count = due_report(store, cfg, now, DIGEST_DAYS, "☀️ Your UTM deadlines")
-    if count:
+    if count != 0:
         for part in split_lines(text):
             store.queue(part)
     store.set("digest_day", day)
@@ -1018,12 +1062,18 @@ def already_there(index, filename, size):
 def download_files(store, code, site, cfg, files, seconds=None, dry_run=False):
     """Save files the user does not have yet. Existing files are never overwritten.
 
+    With a time limit (automatic downloads), settings changed meanwhile apply from the next file.
     Returns (paths saved, number failed)."""
     started, saved, failed, indexes = time.time(), [], 0, {}
     for course, section, cmid, f in files:
         if seconds and time.time() - started > seconds:
             log.info("Download time is up; the rest continues at the next scan")
             break
+        if seconds:
+            cfg = load_config()
+            if not cfg.get("auto_download"):
+                log.info("Automatic downloads were turned off")
+                break
         filename, size = str(f.get("filename")), f.get("filesize") or 0
         stamp = [f.get("timemodified") or 0, size]
         inner = [x for x in (f.get("filepath") or "/").split("/") if x]
@@ -1479,10 +1529,7 @@ def start_document(cfg, kind, text):
     course, a, problem = find_assignment(cfg["sites"][code], text, kind)
     if problem:
         return problem
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), kind, f"assign:{a['id']}", "--telegram",
-                      f"--note={note.strip()}"],
-                     cwd=Path(__file__).resolve().parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    start_background(kind, f"assign:{a['id']}", "--telegram", f"--note={note.strip()}")
     return (f"✍️ {KINDS[kind]['doing']} <b>{esc(a['name'])}</b>. This usually takes several minutes, and I will send "
             "you the PDF here.\nThe questions and your course notes are sent to Claude.")
 
@@ -1560,7 +1607,61 @@ def check_semester(store, cfg, now):
     store.commit()
 
 
-def scan(now=None):
+def track_parts(store, code, problems, now):
+    """Remember which parts of Moodle could not be read, and say so once if it goes on."""
+    key = f"{code}:parts"
+    old, new = store.get(key) or {}, {}
+    for what, reason in problems.items():
+        if reason == "" and what in old:
+            new[what] = old[what]       # not checked this time, so nothing is known to have changed
+        if not reason:
+            continue
+        part = {"count": 0, "since": now, "told": False, **old.get(what, {}), "reason": reason[:200]}
+        part["count"] += 1
+        new[what] = part
+    bad = [w for w, p in new.items() if p["count"] >= FAILURES_BEFORE_ALERT and not p["told"]]
+    good = [w for w, p in old.items() if p["told"] and w in problems and problems[w] is None]
+    if bad:
+        lines = [f"⚠️ <b>Part of Moodle could not be read</b> in the last {FAILURES_BEFORE_ALERT} scans:"]
+        lines += [f"• {esc(w)}" for w in bad]
+        store.queue("\n".join(lines + ["You may be missing updates there, so check Moodle yourself. "
+                                       "Everything else is still being watched. Details: /status"]))
+        for w in bad:
+            new[w]["told"] = True
+    if good:
+        store.queue("\n".join(["✅ <b>Working again:</b>"] + [f"• {esc(w)}" for w in good]))
+    store.set(key, new)
+    store.set(f"{code}:last_ok", now)
+    store.set(f"{code}:last_error", None)
+
+
+def status_report(store, cfg, now):
+    """What the bot last managed to check. Reads only saved results, so it also works when Moodle is down."""
+    hours, lines = cfg.get("scan_hours"), ["🩺 <b>Status</b>"]
+    for code in active_sites(cfg, now):
+        last, error = store.get(f"{code}:last_ok"), store.get(f"{code}:last_error")
+        lines += ["", f"<b>{semester_name(code)}</b>"]
+        if error:
+            lines.append(f"❗ The last scan failed, {ago(now - error['at'])}: {esc(error['reason'])}")
+            if error["login"]:
+                lines.append(f"Run on your PC: <code>python moodle_bot.py login --semester {code}</code>")
+        if last:
+            lines.append(f"{'Last good scan' if error else '✅ Last scan'}: {when(last)} ({ago(now - last)})")
+            if hours and not error and now - last > (2 * hours + 1) * HOUR:
+                lines.append(f"⚠️ It should scan every {hours} hour(s). The computer was probably off or asleep. "
+                             "Send /scan to check now.")
+        elif not error:
+            lines.append("No scan recorded yet. Send /scan.")
+        for what, p in (store.get(f"{code}:parts") or {}).items():
+            lines.append(f"⚠️ Not readable since {when(p['since'])}: {esc(what)} ({esc(p['reason'])})")
+    waiting = store.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+    lines += ["", f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}"]
+    if waiting:
+        lines.append(f"✉️ {waiting} message(s) waiting to be sent at the next scan")
+    return "\n".join(lines)
+
+
+def scan(now=None, telegram_reply=False):
     now = int(now or time.time())
     cfg = load_config()
     if "telegram" not in cfg:
@@ -1576,18 +1677,25 @@ def scan(now=None):
             log.warning("Semester check: %s", e)
         for code, site in active_sites(cfg, now).items():
             fails, token_alert, fail_alert = (f"{code}:{k}" for k in ("fails", "token_alert", "fail_alert"))
+            problems = {}
             try:
-                files = scan_site(store, code, site, now)
+                files = scan_site(store, code, site, now, problems)
+                track_parts(store, code, problems, now)
                 store.set(fails, 0)
                 store.set(token_alert, False)
                 store.set(fail_alert, False)
                 store.commit()      # new state and its messages are saved together
                 downloads.append((code, site, files))
-            except BotError as e:
+            except Exception as e:      # also bugs and odd replies: they must not fail in silence
                 store.rollback()
                 ok = False
-                log.error("Scan of %s failed: %s", code, e)
-                if isinstance(e, MoodleError) and e.code == "invalidtoken":
+                known = isinstance(e, BotError)
+                log.error("Scan of %s failed: %s", code, e, exc_info=not known)
+                reason = str(e) if known else "Unexpected error, see data/bot.log on your PC"
+                expired = isinstance(e, MoodleError) and e.code == "invalidtoken"
+                store.set(f"{code}:last_error", {"at": now, "reason": reason[:300], "login": expired})
+                store.commit()
+                if expired:
                     alert_once(cfg, store, token_alert,
                                f"🔑 Your Moodle login for {semester_name(code)} has expired. Run on your PC:\n"
                                f"<code>python moodle_bot.py login --semester {code}</code>")
@@ -1597,13 +1705,18 @@ def scan(now=None):
                 store.commit()
                 if count >= FAILURES_BEFORE_ALERT:
                     alert_once(cfg, store, fail_alert,
-                               f"❗ The last {count} Moodle scans failed, so you may be missing updates.\n{esc(str(e))}")
+                               f"❗ The last {count} Moodle scans failed, so you may be missing updates.\n{esc(reason)}")
         try:
             queue_digest(store, cfg, now)
         except BotError as e:
             store.rollback()
             log.warning("Morning summary: %s", e)
         sent = store.flush(cfg)
+        if telegram_reply and ok:
+            reply = "✅ Moodle checked. Anything new was sent above." if sent else "✅ Moodle checked. Nothing new."
+            if cfg.get("auto_download"):
+                reply += "\n💾 Saving any new files now. You can keep using the bot."
+            tell_owner(cfg, reply)
         if cfg.get("auto_download"):        # last, so slow downloads never delay messages
             for code, site, files in downloads:
                 saved, _ = download_files(store, code, site, cfg, files, AUTO_DOWNLOAD_SECONDS)
@@ -1685,15 +1798,34 @@ def cmd_list(_):
             print(f"  [ASSIGNMENT] {plain(a['name'])} | due: {due_text(a.get('duedate') or 0, now)}")
 
 
-def cmd_scan(_):
+def tell_owner(cfg, text):
+    """Send a reply that is not worth failing or repeating a scan for."""
+    try:
+        send(cfg, text)
+    except BotError as e:
+        log.error("Reply not sent: %s", e)
+
+
+def cmd_scan(args):
+    if not getattr(args, "telegram", False):
+        return run_scan()
+    try:
+        run_scan(telegram_reply=True)
+    except Exception as e:
+        reason = str(e) if isinstance(e, BotError) else "Something went wrong. See data/bot.log on your PC."
+        tell_owner(need_setup(), f"❗ {esc(reason)}")
+        raise
+
+
+def run_scan(telegram_reply=False):
     private_folder()
     # An exclusive lock, released automatically even if the bot crashes.
     with closing(sqlite3.connect(DATA / "lock.db", timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
-            raise BotError("Another scan is already running. Try again in a minute") from None
-        if not scan():
+            raise BotError("Another scan or download is already running. Try again in a few minutes") from None
+        if not scan(telegram_reply=telegram_reply):
             raise BotError("The scan had errors; see above or data/bot.log")
 
 
@@ -1726,6 +1858,11 @@ def cmd_unmute(args):
 def cmd_muted(_):
     with closing(Store()) as store:
         show(muted_report(store, need_setup()))
+
+
+def cmd_status(_):
+    with closing(Store()) as store:
+        show(status_report(store, need_setup(), int(time.time())))
 
 
 def cmd_digest(args):
@@ -1831,7 +1968,11 @@ HELP = """<b>UTM Moodle bot</b>
 /scan - check Moodle now
 /mute name - stop reminders for an item
 /unmute name - turn them back on
-/muted - list muted items"""
+/muted - list muted items
+/status - see if everything is being checked
+/settings - see your settings
+/videos on or off - download videos
+/autodownload on or off - save new files at every scan"""
 CLAUDE_HELP = """
 /guide name - how to do it, how hard and how long (PDF)
 /draft name - write a study draft (PDF)
@@ -1843,19 +1984,56 @@ def command_menu():
     if shutil.which("claude"):
         menu["guide"] = "How to do an assignment, how hard and how long"
         menu["draft"] = "Study draft for an assignment"
-    menu.update(muted="Muted items", help="All commands")
+    menu.update(muted="Muted items", status="Is everything being checked?", settings="See and change settings", help="All commands")
     return [{"command": name, "description": text} for name, text in menu.items()]
+
+
+def start_background(*arguments):
+    """Run a bot command in a separate process, so the listener keeps answering."""
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *arguments],
+                     cwd=Path(__file__).resolve().parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+
+
+def settings_report(cfg):
+    auto, videos = cfg.get("auto_download", False), cfg.get("download_videos", True)
+    hours, digest_hour = cfg.get("scan_hours"), cfg.get("digest_hour")
+    linked = len(cfg.get("course_folders", {}).get(max(cfg["sites"]), {}))
+    lines = ["⚙️ <b>Settings</b>",
+             f"💾 Automatic downloads: <b>{'on' if auto else 'off'}</b> - /autodownload {'off' if auto else 'on'}",
+             f"🎬 Videos: <b>{'on' if videos else 'off'}</b> - /videos {'off' if videos else 'on'}",
+             f"📁 Files go to: {esc(str(download_folder(cfg)))}"]
+    if linked:
+        lines.append(f"   ({linked} course(s) use a folder of their own)")
+    lines += [f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}",
+              f"📋 Daily summary: {'off' if digest_hour is None else f'{digest_hour}:00'}",
+              "The folder, scan and summary can be changed on your computer."]
+    return "\n".join(lines)
+
+
+SWITCHES = {"/videos": "download_videos", "/autodownload": "auto_download"}
+
+
+def change_switch(command, state):
+    cfg, state = load_config(), state.strip().lower()   # read again: it may have changed since the last command
+    if state not in ("on", "off"):
+        return f"Send <code>{command} on</code> or <code>{command} off</code>.\n\n{settings_report(cfg)}"
+    cfg[SWITCHES[command]] = state == "on"
+    save_config(cfg)
+    note = "\n\nA file that is being downloaded right now will still finish." if state == "off" else ""
+    return f"✅ Saved.\n\n{settings_report(cfg)}{note}"
 
 
 def answer(cfg, text):
     command, _, rest = text.strip().partition(" ")
     command, now = command.split("@")[0].lower(), int(time.time())
     if command == "/scan":
-        try:
-            cmd_scan(None)
-        except BotError as e:
-            return f"❗ {esc(str(e))}"
-        return "✅ Scan finished. Anything new was sent above."
+        start_background("scan", "--telegram")
+        return "🔍 Checking Moodle. I will tell you when it is done."
+    if command == "/settings":
+        return settings_report(load_config())
+    if command in SWITCHES:
+        return change_switch(command, rest)
     if command in ("/draft", "/guide"):
         return start_document(cfg, command[1:], rest)
     with closing(Store()) as store:
@@ -1867,6 +2045,8 @@ def answer(cfg, text):
             return unmute(store, cfg, rest)
         if command == "/muted":
             return muted_report(store, cfg)
+        if command == "/status":
+            return status_report(store, load_config(), now)
     return HELP + (CLAUDE_HELP if shutil.which("claude") else "")
 
 
@@ -1880,6 +2060,9 @@ def handle_updates(cfg, updates):
             reply = answer(cfg, message["text"])
         except BotError as e:
             reply = f"❗ {esc(str(e))}"
+        except sqlite3.OperationalError as e:
+            log.warning("Database: %s", e)
+            reply = "⏳ A scan is saving its results. Try again in a minute."
         except Exception:
             log.exception("Could not answer a command")
             reply = "❗ Something went wrong. See data/listener.log on your PC."
@@ -2113,6 +2296,7 @@ def main(argv=None):
         "mute": (cmd_mute, "stop reminders for an item or a whole course"),
         "unmute": (cmd_unmute, "undo mute"),
         "muted": (cmd_muted, "list muted items"),
+        "status": (cmd_status, "show when Moodle was last checked, and what could not be read"),
         "digest": (cmd_digest, "daily deadline summary"),
         "download": (cmd_download, "save course files into folders"),
         "folder": (cmd_folder, "use your own folder for a course"),
@@ -2127,6 +2311,7 @@ def main(argv=None):
     }
     options = {name: sub.add_parser(name, help=text) for name, (_, text) in commands.items()}
     options["login"].add_argument("--semester", help="5-digit code, such as 26271")
+    options["scan"].add_argument("--telegram", action="store_true", help="also report the result in Telegram")
     options["due"].add_argument("--days", type=int, default=DUE_DAYS)
     options["mute"].add_argument("name", nargs="+", help="part of the name, or an id such as assign:12")
     options["unmute"].add_argument("name", nargs="+")
