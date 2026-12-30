@@ -805,6 +805,29 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.ask(f"/folder {old}", chat=999), "")
         self.assertEqual(bot.load_config(), before)
 
+    def test_moved_course_folder_is_used(self):
+        self.prepare_files()
+        root = bot.DATA.parent / "notes"
+        cfg, course = bot.load_config(), {"id": 1, "fullname": "Maths &amp; Stats"}
+        usual = root / "2026-2027 Sem 1" / "Maths & Stats"
+
+        def home():
+            return bot.course_home(cfg, "26271", course)
+        self.assertEqual(home(), usual)                 # nothing there yet
+        (root / "2025-2026 Sem 1" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), usual)                 # an earlier semester
+        (root / "Year 3" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), root / "Year 3" / "Maths & Stats")
+        self.scan()
+        self.assertEqual(self.downloads(), ["Year 3/Maths & Stats/Week 1/n1.pdf"])
+        (root / "Backup" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), usual)                 # not clear which one
+        usual.mkdir(parents=True)
+        (root / "Backup" / "Maths & Stats").rmdir()
+        self.assertEqual(home(), usual)
+        (root / "Maths & Stats").mkdir()
+        self.assertEqual(home(), root / "Maths & Stats")
+
     def test_new_folder_gets_the_next_files(self):
         self.prepare_files()
         self.scan()

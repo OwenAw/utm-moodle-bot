@@ -1104,8 +1104,7 @@ def download_files(store, code, site, cfg, files, seconds=None, dry_run=False):
                 continue
             base = base / "Moodle"
         else:
-            base = (download_folder(cfg) / safe_name(semester_name(code).replace("/", "-"))
-                    / safe_name(course.get("fullname") or course.get("shortname") or "Course"))
+            base = course_home(cfg, code, course)
         folder = base.joinpath(safe_name(section, 50), *(safe_name(x, 40) for x in inner))
         name = Path(safe_name(filename, 200))
         stem, suffix = name.stem[:80].strip(" ."), name.suffix[:12]
@@ -1141,6 +1140,23 @@ def saved_message(paths):
 
 def download_folder(cfg):
     return Path(cfg.get("download_folder") or Path.home() / "UTM Notes")
+
+
+def course_home(cfg, code, course):
+    """Where the bot keeps a course: semester/course, or the same course folder if the user moved it nearby."""
+    base = download_folder(cfg)
+    name = safe_name(course.get("fullname") or course.get("shortname") or "Course")
+    usual = base / safe_name(semester_name(code).replace("/", "-")) / name
+    if (base / name).is_dir():
+        return base / name
+    if usual.is_dir():
+        return usual
+    try:        # other semesters' folders are left alone, because a course can be taken twice
+        moved = [f / name for f in base.iterdir()
+                 if not re.fullmatch(r"\d{4}-\d{4} Sem \d", f.name) and (f / name).is_dir()]
+    except OSError:
+        moved = []
+    return moved[0] if len(moved) == 1 else usual
 
 
 # ---------- assignment drafts ----------
@@ -1488,8 +1504,7 @@ def write_document(kind, cfg, code, course, a, note=""):
     """Collect the material, ask Claude, save the result. Returns (path, facts, warnings)."""
     site, warnings = cfg["sites"][code], []
     linked = linked_folder(cfg, code, course)
-    home = linked or (download_folder(cfg) / safe_name(semester_name(code).replace("/", "-"))
-                      / safe_name(course.get("fullname") or "Course"))
+    home = linked or course_home(cfg, code, course)
     if linked and not linked.is_dir():
         raise BotError(f"Course folder not found: {linked}")
     with tempfile.TemporaryDirectory(prefix="draft-") as tmp:

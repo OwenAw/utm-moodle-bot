@@ -87,7 +87,7 @@ Run these as `python moodle_bot.py <command>` in this folder.
 | `unschedule` | stop everything automatic |
 | `login` | log in again, for a new semester or an expired login |
 
-Downloads never overwrite a file. An updated file is saved separately, with its date in the name. In a folder you linked, files you already have are skipped, even if you renamed them.
+Files are saved as semester, course, section. If you move a course folder out of the semester folder, but keep its name and leave it in the download folder or one folder below, new files follow it there. Downloads never overwrite a file. An updated file is saved separately, with its date in the name. In a folder you linked, files you already have are skipped, even if you renamed them.
 
 ## Guides and study drafts (optional)
 
