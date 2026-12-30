@@ -2,9 +2,78 @@
 
 [English](README.md) | 简体中文
 
+**[5 步安装教程](#安装教程)** · [它会通知什么](#它会通知什么) · [Telegram 指令](#在-telegram-使用)
+
 UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑上运行，只需要 Python 3.9 或更新版本，不会在 Moodle 上提交或发布任何东西。
 
 非官方项目，与 Universiti Teknologi Malaysia 没有关联，也未获其认可。
+
+## 安装教程
+
+大约需要 10 分钟。你需要一台常用的电脑、手机上的 Telegram，以及 UTM e-learning 的账号。不需要会写程序。
+
+### 1. 安装 Python
+
+从 [python.org](https://www.python.org/downloads/) 下载 3.9 或更新版本。
+
+- **Windows：** 如果安装程序显示 “Add python.exe to PATH”，请勾选。
+- **macOS：** 装好后，打开“应用程序”里新的 Python 文件夹，双击 `Install Certificates.command`。
+
+### 2. 下载 bot
+
+1. 在这个页面点绿色的 **Code** 按钮，再点 **Download ZIP**。
+2. 解压 ZIP，不要直接在压缩包里运行。
+3. 把解压后的文件夹放到固定的位置，例如“文档”。自动扫描会记住这个位置。
+
+### 3. 建立你的 Telegram bot
+
+每个人都要用自己的 bot，不要用朋友的。
+
+1. 在 Telegram 打开 [@BotFather](https://t.me/BotFather)（有蓝色勾的那个），发送 `/newbot`。
+2. 取一个名字，例如 `My UTM Bot`。
+3. 取一个以 `bot` 结尾、还没被用过的用户名，例如 `aminah_utm_bot`。
+4. BotFather 会回复一个 **token**，是一长串像 `1234567890:AAE...` 的代码。把它复制下来。它就像密码，不要分享，也不要截图发出去。
+
+### 4. 运行设置程序
+
+- **Windows：** 双击 `setup.bat`。如果 Windows 提示已保护你的电脑，点 **更多信息 → 仍要运行**，但前提是你从这个页面下载。
+- **macOS 或 Linux：** 在这个文件夹打开终端，运行 `sh setup.sh`。Linux 需要 systemd。
+
+窗口会用英文依次问你：
+
+| 它要什么 | 怎么做 |
+|---|---|
+| Bot token | 粘贴 token，按 Enter。**粘贴或输入时画面不会显示任何东西，这是正常的。** |
+| 给 bot 发一条消息 | 打开它显示的链接，在 Telegram 按 **Start**。如果显示的名字是你，输入 `y`。 |
+| UTM username 和 password | 用 e-learning 的账号。密码同样不会显示，只会发送给 UTM，不会被保存。 |
+| 每日总结的时间 | 按 Enter 是早上 8 点，也可以输入其他小时（0-23），不要就输入 `n`。 |
+| Save all course files? | 输入 `y` 会下载你的笔记，可能有几百 MB。以后可以更改。 |
+| Answer commands in Telegram? | 建议输入 `y`，这样才能使用 `/due` 等指令。 |
+
+### 5. 确认成功
+
+几分钟内，Telegram 会收到 “✅ Watching ... courses” 和即将到来的截止日期。给 bot 发 `/due` 试试看。第一次扫描不会通知 Moodle 上原有的内容，只通知之后的变化。
+
+电脑开着并且已登录系统时，每 2 小时扫描一次。关机期间的变化会在下一次扫描时通知。
+
+### 遇到问题
+
+| 问题 | 解决方法 |
+|---|---|
+| “Python 3.9 or newer is needed” | 安装 Python（第 1 步），再重新运行设置程序。 |
+| “No message arrived” | 重新运行设置程序，并在 3 分钟内给 bot 发消息。 |
+| “Login failed” | 确认同样的账号密码能登录 [elearning.utm.my](https://elearning.utm.my)。 |
+| bot 没有回复 | 等一分钟，确认电脑开着，再运行 `python moodle_bot.py listener on`。 |
+| 找不到 `python` 指令 | Windows 改用 `py`，macOS 和 Linux 改用 `python3`。 |
+| 移动了文件夹 | 在新的位置运行 `python moodle_bot.py schedule` 和 `python moodle_bot.py listener on`。 |
+
+可以放心重新运行设置程序，已完成的步骤会跳过。在 Windows 输入指令的方法：用文件资源管理器打开 bot 的文件夹，点地址栏，输入 `cmd`，按 Enter。
+
+还是不行？可以开一个 [issue](https://github.com/OwenAw/utm-moodle-bot/issues)，附上错误信息，但不要包含 token、密码或 `data` 文件夹里的任何内容。
+
+**更新：** 重新下载 ZIP，用里面的文件覆盖旧文件，保留你的 `data` 文件夹。**停用：** 运行 `python moodle_bot.py unschedule`，再删除文件夹。
+
+自动运行功能每天在 Windows 上使用；macOS 和 Linux 目前只跑过自动测试，定时功能如有问题请告诉我们。
 
 ## 它会通知什么
 
@@ -16,19 +85,6 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 - 新学期网站上线、登录过期、连续多次扫描失败，或 Moodle 的某一部分（例如测验或某一门课）一直读不到
 
 开放时间不超过一天的测验按开始时间提醒，更长的按结束时间提醒。
-
-## 安装
-
-1. 安装 [Python](https://www.python.org/downloads/) 3.9 或更新版本。Windows 用户记得勾选 “Add python.exe to PATH”。
-2. 下载这个项目（**Code → Download ZIP**，然后解压），或用 Git clone。
-3. 把文件夹放到固定的位置，因为定时任务会记住它的路径。
-4. 开始设置：
-   - **Windows：** 双击 `setup.bat`。
-   - **macOS 或 Linux：** 运行 `sh setup.sh`。Linux 需要 systemd。
-
-设置过程会连接 Telegram、登录 UTM，并开启自动扫描。你的密码只会发送给 UTM，不会被保存。
-
-电脑开着并且已登录系统时才会扫描。自动运行功能每天在 Windows 上使用；macOS 和 Linux 目前只跑过自动测试，定时功能如有问题请告诉我们。
 
 ## 在 Telegram 使用
 

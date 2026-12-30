@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+**[Set it up in 5 steps](#set-up)** · [What it tells you](#what-it-tells-you) · [Commands](#in-telegram)
+
 Sends you a Telegram message when something changes on UTM e-learning. It runs on your own computer, needs only Python 3.9 or newer, and never submits or posts anything to Moodle.
 
 Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
@@ -22,6 +24,73 @@ Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
 > • Research proposal<br>
 > &nbsp;&nbsp;&nbsp;5:00 PM · Science and Society
 
+## Set up
+
+It takes about 10 minutes. You need a computer you use often, Telegram on your phone, and your UTM e-learning login. You do not need to know how to code.
+
+### 1. Install Python
+
+Get version 3.9 or newer from [python.org](https://www.python.org/downloads/).
+
+- **Windows:** if the installer shows "Add python.exe to PATH", tick it.
+- **macOS:** after installing, open the new Python folder in Applications and double-click `Install Certificates.command`.
+
+### 2. Download the bot
+
+1. On this page, click the green **Code** button, then **Download ZIP**.
+2. Extract the ZIP. Do not run the bot from inside it.
+3. Move the extracted folder somewhere permanent, such as Documents. Automatic scans remember this location.
+
+### 3. Create your Telegram bot
+
+Everyone needs their own bot. Do not use a friend's.
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather) (the one with the blue tick) and send `/newbot`.
+2. Choose any name, such as `My UTM Bot`.
+3. Choose a username that ends in `bot` and is not taken, such as `aminah_utm_bot`.
+4. BotFather replies with a **token**, a long code like `1234567890:AAE...`. Copy it. It works like a password, so do not share it or post a screenshot of it.
+
+### 4. Run the setup
+
+- **Windows:** double-click `setup.bat`. If Windows warns that it protected your PC, click **More info → Run anyway**, but only if you downloaded the bot from this page.
+- **macOS or Linux:** open a terminal in the folder and run `sh setup.sh`. Linux needs systemd.
+
+A window asks you these questions:
+
+| It asks for | What to do |
+|---|---|
+| Bot token | Paste the token and press Enter. **Nothing appears as you paste or type; this is normal.** |
+| A message to your bot | Open the link it shows, press **Start** in Telegram, then type `y` if the name shown is yours. |
+| UTM username and password | Use your e-learning login. The password also stays hidden. It is sent only to UTM and is not saved. |
+| Hour for the daily summary | Press Enter for 8 AM, type another hour (0-23), or `n` for none. |
+| Save all course files? | `y` downloads your notes, which can be several hundred MB. You can change this later. |
+| Answer commands in Telegram? | `y` is recommended, so that `/due` and the others work. |
+
+### 5. Check that it works
+
+Within a few minutes, Telegram shows "✅ Watching ... courses" with your upcoming deadlines. Send `/due` to your bot to try it. The first scan does not report what was already on Moodle, only what changes from now on.
+
+Scans run every 2 hours while your computer is on and you are signed in. Changes made while it was off are reported at the next scan.
+
+### If something goes wrong
+
+| Problem | Try this |
+|---|---|
+| "Python 3.9 or newer is needed" | Install Python (step 1), then run the setup again. |
+| "No message arrived" | Run the setup again, and send your bot a message within 3 minutes. |
+| "Login failed" | Check that the same username and password work on [elearning.utm.my](https://elearning.utm.my). |
+| The bot does not answer | Wait a minute, check that your computer is on, then run `python moodle_bot.py listener on`. |
+| `python` is not recognised | Use `py` instead on Windows, or `python3` on macOS and Linux. |
+| You moved the folder | Run `python moodle_bot.py schedule` and `python moodle_bot.py listener on` in the new place. |
+
+It is safe to run the setup again; finished steps are skipped. To type a command on Windows, open the bot's folder in File Explorer, click the address bar, type `cmd` and press Enter.
+
+Still stuck? Open an [issue](https://github.com/OwenAw/utm-moodle-bot/issues) with the error message, but never include your token, your password or anything from the `data` folder.
+
+**Update:** download the ZIP again and copy its files over the old ones. Keep your `data` folder. **Stop:** run `python moodle_bot.py unschedule`, then delete the folder.
+
+Automatic running is used daily on Windows. On macOS and Linux only the automated tests have been run, so please report problems with the schedule there.
+
 ## What it tells you
 
 - new or updated notes, activities, text notices and the text under section headings, with what the text says
@@ -32,20 +101,6 @@ Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
 - a new semester site, an expired login, repeated failed scans, or one part of Moodle (such as quizzes or one course) that stays unreadable
 
 A quiz open for a day or less is counted from when it opens. A longer one is counted from when it closes.
-
-## Set up
-
-1. Install [Python](https://www.python.org/downloads/) 3.9 or newer. On Windows, tick "Add python.exe to PATH".
-2. Download this project (**Code → Download ZIP**, then extract it) or clone it.
-3. Put the folder somewhere permanent, because the schedule remembers its location.
-4. Start the setup:
-
-   - **Windows:** double-click `setup.bat`.
-   - **macOS or Linux:** run `sh setup.sh`. Linux needs systemd.
-
-Setup connects Telegram, logs in to UTM and turns on automatic scans. Your password is sent only to UTM and is not saved.
-
-Scans run while your computer is on and you are signed in. Automatic running is used daily on Windows; on macOS and Linux only the automated tests have been run, so please report problems with the schedule there.
 
 ## In Telegram
 
