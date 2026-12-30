@@ -785,6 +785,78 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.ask("/videos on", chat=999), "")
         self.assertEqual(bot.load_config(), before)
 
+    def test_folder_from_telegram(self):
+        old, new = bot.DATA.parent / "old", bot.DATA.parent / "My Notes" / "Sem 1"
+        self.set_config(download_folder=str(old), auto_download=True)
+        old.mkdir()
+        self.assertIn(str(old.name), self.ask("/folder"))
+        out = self.ask(f'/folder "{new}"')
+        self.assertIn("did not exist, so I made it", out)
+        self.assertIn("move what is inside", out)
+        self.assertEqual(Path(bot.load_config()["download_folder"]), new.resolve())
+        self.assertEqual(list(new.iterdir()), [])
+        self.assertIn("Sem 1", self.ask("/settings"))
+        self.assertIn("Already set", self.ask(f"/folder {new}"))
+        before = bot.load_config()
+        (bot.DATA.parent / "file.txt").write_text("x")
+        for bad in ("Notes", "../x", str(bot.DATA.parent / "file.txt"), str(bot.DATA.parent / "file.txt" / "x"), "/a\0b"):
+            with self.subTest(bad):
+                self.assertIn("Nothing was changed", bot.answer(before, f"/folder {bad}"))
+        self.assertEqual(self.ask(f"/folder {old}", chat=999), "")
+        self.assertEqual(bot.load_config(), before)
+
+    def test_new_folder_gets_the_next_files(self):
+        self.prepare_files()
+        self.scan()
+        new = bot.DATA.parent / "new"
+        self.ask(f"/folder {new}")
+        self.assertEqual(self.scan(), "")
+        FAKE.contents[1][0]["modules"].append(Fake.module(11, "More", "n2.pdf"))
+        FAKE.contents[1][0]["modules"][1]["contents"][0]["fileurl"] = (
+            bot.HOME + "/26271/webservice/pluginfile.php/1/b")
+        self.scan()
+        self.assertEqual([p.name for p in new.rglob("*.pdf")], ["n2.pdf"])
+
+    def listen(self, *polls, terminal=False):
+        """Run the listener until the polls are used up. A function is called before its poll returns nothing."""
+        class Stop(Exception):
+            pass
+        calls, polls = [], iter(polls)
+
+        def telegram(token, method, **params):
+            calls.append(method)
+            if method != "getUpdates":
+                return {}
+            step = next(polls, Stop)
+            if step is Stop:
+                raise Stop
+            return step() or [] if callable(step) else step
+        with mock.patch.object(bot, "telegram", telegram), mock.patch.object(bot.sys, "stdout") as out:
+            out.isatty.return_value = terminal
+            try:
+                bot.cmd_listen(None)
+                return "restarted", calls
+            except Stop:
+                return "running", calls
+
+    def test_listener_restarts_after_an_update(self):
+        program = bot.DATA.parent / "program.py"
+        program.write_text("a = 1")
+        message = [{"update_id": 1, "message": {"chat": {"id": 1}, "text": "/help"}}]
+        with mock.patch.object(bot, "__file__", str(program)):
+            self.assertEqual(self.listen([], [], [])[0], "running")
+            state, calls = self.listen([], lambda: program.write_text("a = 22") and None, [], [], [])
+            self.assertEqual((state, calls.count("getUpdates")), ("restarted", 3))
+            state, calls = self.listen([])                       # the new version says so, once
+            self.assertEqual(calls.count("sendMessage"), 1)
+            self.assertNotIn("sendMessage", self.listen([])[1])
+            # Half-written code is left alone, and a command is confirmed to Telegram first.
+            self.assertEqual(self.listen(lambda: program.write_text("a = (") and None, [], [])[0], "running")
+            state, calls = self.listen(lambda: program.write_text("a = 333") and None, message, [], [], [])
+            self.assertEqual((state, calls.count("getUpdates")), ("restarted", 3))
+            self.assertEqual(self.listen(lambda: program.write_text("a = 4444") and None, [], [], terminal=True)[0],
+                             "running")
+
     def test_switches_keep_changes_made_on_the_computer(self):
         old = bot.load_config()
         self.set_config(download_folder="/new")

@@ -62,10 +62,11 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 | `/settings` | see your settings |
 | `/videos on` or `off` | include or leave out videos in downloads |
 | `/autodownload on` or `off` | save new files at every scan |
+| `/folder PATH` | change where files are saved; `/folder` shows the current place |
 | `/guide name` | how to do an assignment, how hard it is and how long it takes (PDF, see below) |
 | `/draft name` | write a study draft for an assignment (PDF, see below) |
 
-The bot answers only you. `/scan` runs in the background, so other commands keep working while it checks Moodle and saves files. A changed download setting applies from the next file. If a scan fails because of the network, the listener tries again after a few minutes.
+The bot answers only you. `/scan` runs in the background, so other commands keep working while it checks Moodle and saves files. A changed download setting applies from the next file. If a scan fails because of the network, the listener tries again after a few minutes. After you replace `moodle_bot.py` with a newer version, the listener restarts by itself within about 5 minutes and tells you in Telegram.
 
 ## On your computer
 

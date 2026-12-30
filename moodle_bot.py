@@ -1996,7 +1996,8 @@ HELP = """<b>UTM Moodle bot</b>
 /status - see if everything is being checked
 /settings - see your settings
 /videos on or off - download videos
-/autodownload on or off - save new files at every scan"""
+/autodownload on or off - save new files at every scan
+/folder path - change where files are saved"""
 CLAUDE_HELP = """
 /guide name - how to do it, how hard and how long (PDF)
 /draft name - write a study draft (PDF)
@@ -2026,12 +2027,12 @@ def settings_report(cfg):
     lines = ["⚙️ <b>Settings</b>",
              f"💾 Automatic downloads: <b>{'on' if auto else 'off'}</b> - /autodownload {'off' if auto else 'on'}",
              f"🎬 Videos: <b>{'on' if videos else 'off'}</b> - /videos {'off' if videos else 'on'}",
-             f"📁 Files go to: {esc(str(download_folder(cfg)))}"]
+             f"📁 Files go to: <code>{esc(str(download_folder(cfg)), 500)}</code> - /folder"]
     if linked:
         lines.append(f"   ({linked} course(s) use a folder of their own)")
     lines += [f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}",
               f"📋 Daily summary: {'off' if digest_hour is None else f'{digest_hour}:00'}",
-              "The folder, scan and summary can be changed on your computer."]
+              "The scan and summary times can be changed on your computer."]
     return "\n".join(lines)
 
 
@@ -2048,6 +2049,47 @@ def change_switch(command, state):
     return f"✅ Saved.\n\n{settings_report(cfg)}{note}"
 
 
+def change_folder(text):
+    """Set where course files are saved. The folder is made now, so that a wrong path fails here and not later."""
+    cfg = load_config()
+    text = text.strip().strip('"“”').strip()
+    now_at = f"Files go to:\n<code>{esc(str(download_folder(cfg)), 500)}</code>"
+    if not text:
+        example = r"D:\UTM Notes" if os.name == "nt" else "~/UTM Notes"
+        return f"📁 {now_at}\n\nTo change it, send the full path, for example:\n<code>/folder {example}</code>"
+    problem = None
+    try:
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            problem = "Send the full path, starting with the drive or your home folder"
+        else:
+            path = path.resolve()
+            is_new = not path.exists()
+            path.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=path):
+                pass
+    except (OSError, ValueError, RuntimeError) as e:
+        problem = f"That folder cannot be used ({getattr(e, 'strerror', None) or e})"
+    if problem:
+        return f"❗ {esc(problem, 300)}. Nothing was changed.\n\n{now_at}"
+    old = download_folder(cfg)
+    if path == old:
+        return f"📁 Already set. {now_at}"
+    cfg["download_folder"] = str(path)
+    save_config(cfg)
+    lines = [f"✅ Saved. New files go to:\n<code>{esc(str(path), 500)}</code>"]
+    if is_new:
+        lines.append("This folder did not exist, so I made it.")
+    if old.is_dir():
+        lines.append(f"\nFiles you already have stay in <code>{esc(str(old), 500)}</code> and are not downloaded "
+                     "again. If you want them together, move what is inside to the new folder.")
+    if any(cfg.get("course_folders", {}).get(max(cfg["sites"]), {}).values()):
+        lines.append("Courses with a folder of their own keep it.")
+    if not cfg.get("auto_download"):
+        lines.append("Automatic downloads are off: /autodownload on")
+    return "\n".join(lines)
+
+
 def answer(cfg, text):
     command, _, rest = text.strip().partition(" ")
     command, now = command.split("@")[0].lower(), int(time.time())
@@ -2056,6 +2098,8 @@ def answer(cfg, text):
         return "🔍 Checking Moodle. I will tell you when it is done."
     if command == "/settings":
         return settings_report(load_config())
+    if command == "/folder":
+        return change_folder(rest)
     if command in SWITCHES:
         return change_switch(command, rest)
     if command in ("/draft", "/guide"):
@@ -2110,6 +2154,35 @@ def start_retry(cfg):
     return due
 
 
+def code_stamp():
+    try:
+        info = Path(__file__).stat()
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
+
+
+def code_digest():
+    """Identifies this version of the program. None if the file is missing or only half written."""
+    try:
+        source = Path(__file__).read_bytes()
+        compile(source, "moodle_bot.py", "exec")
+        return hashlib.sha256(source).hexdigest()[:16]
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def announce_update(cfg):
+    """After a restart, say so if the program is not the one that ran before."""
+    digest_now = code_digest()
+    with closing(Store()) as store:
+        before = store.get("listener_code")
+        store.set("listener_code", digest_now)
+        store.commit()
+    if before and before != digest_now:
+        tell_owner(cfg, "🔄 The bot was updated and is running the new version.")
+
+
 def cmd_listen(_):
     need_setup()
     with closing(sqlite3.connect(DATA / "listen.db", timeout=0)) as lock:
@@ -2118,8 +2191,20 @@ def cmd_listen(_):
         except sqlite3.OperationalError:
             raise BotError("The listener is already running") from None
         log.info("Listening for Telegram commands")
-        offset, menu_set, quiet_until = 0, False, 0
+        offset, menu_set, quiet_until, updates = 0, False, 0, []
+        started = seen = code_stamp()
+        announce_update(load_config())
         while True:
+            # Stop when the program was replaced: the schedule starts it again within 5 minutes. Wait until the
+            # file stays the same and Telegram knows the last command was handled, or it would be answered twice.
+            stamp = code_stamp()
+            if stamp not in (None, started) and stamp == seen and not updates and code_digest():
+                if not (sys.stdout and sys.stdout.isatty()):
+                    log.info("The program was updated; restarting")
+                    return
+                log.warning("The program was updated. Close this and start it again to use the new version")
+                started = stamp
+            seen = stamp
             cfg = load_config()
             token = cfg["telegram"]["token"]
             try:
@@ -2272,7 +2357,7 @@ def cmd_listener(args):
     need_setup()
     if args.state == "on":
         install_job(job(LISTENER_NAME, "listen", always=True))
-        print("Telegram commands start within a minute. Send /help to your bot.")
+        print("Telegram commands start within a minute, and restart by themselves after an update. Send /help to your bot.")
     else:
         remove_job(LISTENER_NAME)
         print("Telegram commands are off.")
