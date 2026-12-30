@@ -1391,6 +1391,122 @@ class BotTest(unittest.TestCase):
         self.assertEqual(seen["prompts"], [])
         self.assertIn("Another draft", FAKE.sent[-1])
 
+    # ---- searching course files ----
+
+    def course_library(self):
+        """A download folder with a PDF, a presentation, a Word file and files that can only be found by name."""
+        root = bot.DATA.parent / "notes"
+        self.set_config(download_folder=str(root))
+        maths = root / "2026-2027 Sem 1" / "SSCM3503-01 KOMPLEKS (COMPLEX VARIABLES)"
+        (maths / "Week 1").mkdir(parents=True)
+        (maths / "AI Drafts").mkdir()
+        (maths / "Week 1" / "ch5.pdf").write_bytes(b"pdf")
+        (maths / "Week 1" / "Residue tutorial.ppt").write_bytes(b"old")
+        (maths / "AI Drafts" / "draft.md").write_text("residue theorem")
+        with zipfile.ZipFile(maths / "Week 1" / "slides.pptx", "w") as z:
+            for n, text in ((1, "Welcome"), (2, "Poles &amp; residues")):
+                z.writestr(f"ppt/slides/slide{n}.xml", f"<a:p>{text}</a:p>")
+        with zipfile.ZipFile(maths / "Week 1" / "plan.docx", "w") as z:
+            z.writestr("word/document.xml", "<w:p>The string theory of A&lt;B</w:p>")
+        return maths / "Week 1"
+
+    PDF = ["Intro", "By the resi-\r\ndue\r\ntheorem, a ﬁnite sum <of> terms", "", "Residue theorem again"]
+
+    def find(self, *argv, reader="pypdf", pages=None):
+        FAKE.sent.clear()
+        with mock.patch.object(bot, "pdf_reader", return_value=reader), mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "pdf_pages", side_effect=pages or (lambda *a: self.PDF)) as self.read:
+            bot.main(["find", "--telegram", *argv])
+        return "\n".join(FAKE.sent)
+
+    def test_find_shows_file_page_and_text(self):
+        self.course_library()
+        out = self.find("residue", "theorem")
+        self.assertIn("<b>Complex Variables</b>", out)
+        self.assertRegex(out, r"ch5\.pdf, p\. 2, 4 - /get_\d+")
+        self.assertIn("By the <b>residue theorem</b>, a finite sum &lt;of&gt; terms", out)
+        self.assertNotIn("draft.md", out)
+        out = self.find("--query=RESIDUE")
+        self.assertIn("slides.pptx, slide 2", out)
+        self.assertIn("Residue tutorial.ppt", out)              # by its name
+        self.assertIn("1 old .doc or .ppt", out)
+        self.assertEqual(self.read.call_count, 0)               # nothing changed, so nothing is read again
+
+    def test_find_names_the_course_after_folders_were_moved(self):
+        week = self.course_library()
+        week.parent.rename(bot.DATA.parent / "notes" / week.parent.name)
+        self.assertIn("<b>Complex Variables</b>", self.find("theorem"))
+
+    def test_find_words_apart_and_word_starts(self):
+        self.course_library()
+        self.assertIn("ch5.pdf, p. 2", self.find("terms finite"))
+        self.assertIn("nothing found", self.find("ring"))       # not inside "string"
+        self.assertIn("plan.docx - /get_", self.find("a<b"))
+        self.assertIn("nothing found", self.find("--query=--x (["))
+
+    def test_find_follows_changed_and_deleted_files(self):
+        week = self.course_library()
+        self.find("theorem")
+        (week / "ch5.pdf").write_bytes(b"new pdf")
+        self.assertIn("nothing found", self.find("theorem", pages=lambda *a: ["Other"]))
+        (week / "ch5.pdf").unlink()
+        self.assertIn("nothing found", self.find("other"))
+        with bot.closing(bot.open_index()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM files WHERE path LIKE '%ch5%'").fetchone()[0], 0)
+
+    def test_find_without_a_pdf_reader(self):
+        self.course_library()
+        out = self.find("theorem", reader=None)
+        self.assertIn("1 PDF file(s) were searched by name only", out)
+        self.assertIn("pip install pypdf", out)
+        self.assertIn("ch5.pdf, p. 2", self.find("theorem"))    # read as soon as there is one
+
+    def test_find_survives_damaged_and_scanned_files(self):
+        week = self.course_library()
+        (week / "broken.pptx").write_bytes(b"not a zip")
+        out = self.find("poles", pages=lambda *a: ["", " "])
+        self.assertIn("slides.pptx", out)
+        self.assertIn("1 scanned or without text", out)
+        self.assertIn("1 damaged", out)
+
+    def test_find_in_a_linked_folder(self):
+        mine = bot.DATA.parent / "My Maths"
+        mine.mkdir()
+        (mine / "past paper.txt").write_text("Evaluate the contour integral")
+        self.set_config(course_folders={"26271": {"1": str(mine)}}, download_folder=str(bot.DATA.parent / "none"))
+        self.assertIn("My Maths", self.find("contour"))
+        self.set_config(course_folders={})
+        self.assertIn("no course files", self.find("contour"))
+
+    def test_found_file_is_sent(self):
+        week = self.course_library()
+        number = bot.re.search(r"ch5\.pdf.*?/get_(\d+)", self.find("theorem"))[1]
+        self.find("--send", number)
+        self.assertEqual(FAKE.files, [("ch5.pdf", b"pdf")])
+        with mock.patch.object(bot, "SEND_LIMIT_MB", 0):
+            self.assertIn("does not accept", self.find("--send", number))
+        (week / "ch5.pdf").unlink()
+        self.assertIn("no longer there", self.find("--send", number))
+        self.assertIn("no longer there", self.find("--send", "999"))
+        self.assertEqual(len(FAKE.files), 1)
+
+    def test_find_from_telegram(self):
+        with mock.patch.object(bot.subprocess, "Popen") as start:
+            self.assertIn("Send what to look for", self.ask("/find"))
+            self.assertEqual(self.ask("/find x y", chat=999), "")
+            self.ask("/get_1x")
+            start.assert_not_called()
+            self.assertIn("Searching", self.ask("/find --send 3"))
+            self.assertEqual(start.call_args[0][0][-3:], ["find", "--telegram", "--query=--send 3"])
+            self.assertIn("Sending", self.ask("/get_12"))
+            self.assertEqual(start.call_args[0][0][-3:], ["find", "--telegram", "--send=12"])
+
+    def test_second_search_waits(self):
+        self.course_library()
+        with bot.closing(bot.sqlite3.connect(bot.DATA / "find.db")) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertIn("still running", self.find("theorem"))
+
     def test_second_scan_is_blocked(self):
         with bot.closing(bot.sqlite3.connect(bot.DATA / "lock.db")) as lock:
             lock.execute("BEGIN EXCLUSIVE")

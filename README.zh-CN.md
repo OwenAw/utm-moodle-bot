@@ -38,6 +38,7 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 |---|---|
 | `/due` | 查看未来两周没完成的作业和测验 |
 | `/scan` | 马上检查 Moodle |
+| `/find 关键词` | 搜索已下载课件的内容（见下文） |
 | `/mute 名称` | 停止某个作业、测验或整门课的提醒 |
 | `/unmute 名称` | 恢复提醒 |
 | `/muted` | 查看已静音的项目 |
@@ -89,6 +90,15 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 - 内容可能有错，难度和时间只是估计，每一步都要核对。
 - **请遵守 UTM 和讲师对 AI 的规定。** 把 AI 写的内容当成自己的作业提交，可能构成学术不端。最后的版本请自己写。
 
+## 搜索课件
+
+`/find residue theorem` 会列出哪些文件的第几页有这个词组（没有的话，就找同一页里包含所有词的），并附上前后文字。点文件旁边的 `/get_12`，bot 就把文件发到你的手机（最大 50 MB）。在电脑上用 `python moodle_bot.py find residue theorem`。
+
+- 搜索范围是下载文件夹和你链接的课程文件夹，支持 PDF、Word、PowerPoint 和文字文件。不使用 AI，只有搜索结果和你要的文件会经过 Telegram。
+- 搜索 PDF 需要 `pdftotext`（TeX Live、MiKTeX 和 [poppler](https://poppler.freedesktop.org) 都有），或用 `python -m pip install pypdf` 安装 Python 包。
+- 第一次搜索要读取所有文件，可能需要几分钟。之后只读新的和改过的文件。
+- 扫描成图片的页面搜不到，数学公式也常常搜不到。旧的 `.doc`、`.ppt` 和其他类型的文件只能按文件名搜索。
+
 ## 新学期
 
 UTM 每个学期使用新的网站。bot 每天检查一次，新网站上线时会通知你，到时运行 `login`。旧学期会继续检查 4 周。
@@ -103,7 +113,9 @@ UTM 每个学期使用新的网站。bot 每天检查一次，新网站上线时
 
 `data/` 里有你的 Telegram token、Moodle token 和扫描记录。拿到 token 的人可以使用你的 bot 或读取你的 Moodle 账号，所以不要分享或上传这个文件夹，也不要把里面的内容贴到 GitHub issue。如果 token 泄露，Telegram 的可以向 @BotFather 发送 `/revoke` 作废；Moodle 的请更改 UTM 密码，并向 UTM e-learning 支持人员查询如何重设 token。
 
-错误记录在 `data/bot.log`、`data/listener.log` 和 `data/draft.log`。
+如果使用 `/find`，里面还有课件的文字内容。
+
+错误记录在 `data/bot.log`、`data/listener.log`、`data/draft.log` 和 `data/find.log`。
 
 ## 测试
 

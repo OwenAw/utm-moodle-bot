@@ -55,6 +55,7 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 |---|---|
 | `/due` | see unfinished work in the next 2 weeks |
 | `/scan` | check Moodle now |
+| `/find words` | search inside your saved course files (see below) |
 | `/mute name` | stop reminders for an assignment, quiz or whole course |
 | `/unmute name` | turn them back on |
 | `/muted` | list what is muted |
@@ -106,6 +107,15 @@ On your computer, use `python moodle_bot.py guide Assignment 2` or `draft Assign
 - Drafts and guides can be wrong, and the difficulty and hours are estimates. Check each step.
 - **Follow UTM's and your lecturer's rules on AI.** Handing in AI-written work as your own can be academic misconduct. Write the final version yourself.
 
+## Searching your files
+
+`/find residue theorem` lists the saved files and pages with that phrase, or with all of the words, and a line of text around it. Tap `/get_12` next to a file to have it sent to your phone (up to 50 MB). On your computer, use `python moodle_bot.py find residue theorem`.
+
+- It searches your download folder and the folders you linked, in PDF, Word, PowerPoint and text files. No AI is used, and only the answer and the files you ask for go through Telegram.
+- PDFs need one extra program: `pdftotext`, which comes with TeX Live, MiKTeX and [poppler](https://poppler.freedesktop.org), or the Python package from `python -m pip install pypdf`.
+- The first search reads every file and can take a few minutes. After that, only new and changed files are read.
+- Scanned pages have no text to search, and formulas are often stored in a way that cannot be found. Old `.doc` and `.ppt` files, and files of other types, are found by name only.
+
 ## New semester
 
 UTM uses a new site each semester. The bot checks daily and messages you when it appears; run `login` then. The old semester is checked for 4 more weeks.
@@ -118,7 +128,7 @@ UTM uses a new site each semester. The bot checks daily and messages you when it
 
 ## Private files
 
-`data/` holds your Telegram token, Moodle token and scan history. Anyone with these tokens can use your bot or read your Moodle account, so never share or upload that folder, or paste its contents into a GitHub issue. If a token leaks, send `/revoke` to @BotFather for Telegram, and change your UTM password and ask UTM's e-learning support how to reset the Moodle token. Errors are written to `data/bot.log`, `data/listener.log` and `data/draft.log`.
+`data/` holds your Telegram token, Moodle token and scan history. Anyone with these tokens can use your bot or read your Moodle account, so never share or upload that folder, or paste its contents into a GitHub issue. If a token leaks, send `/revoke` to @BotFather for Telegram, and change your UTM password and ask UTM's e-learning support how to reset the Moodle token. It also holds the text of your course files if you use `/find`. Errors are written to `data/bot.log`, `data/listener.log`, `data/draft.log` and `data/find.log`.
 
 ## Tests
 

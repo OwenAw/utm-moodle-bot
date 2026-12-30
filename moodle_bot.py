@@ -7,6 +7,7 @@ import argparse
 import getpass
 import hashlib
 import html
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1272,13 +1274,18 @@ OFFICE = {".docx": r"word/document\.xml", ".pptx": r"ppt/slides/slide\d+\.xml"}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def office_text(path):
-    """The plain text of a Word or PowerPoint file."""
+def office_pages(path):
+    """The plain text of a Word file, or of each slide of a PowerPoint file."""
     with zipfile.ZipFile(path) as z:
         parts = [n for n in z.namelist() if re.fullmatch(OFFICE[path.suffix.lower()], n)]
         parts.sort(key=lambda n: (len(n), n))
         pages = [z.read(n).decode("utf-8", "replace") for n in parts]
-    return "\n\n".join(html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</[aw]:p>", "\n", p))) for p in pages)
+    return [html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</[aw]:p>", "\n", p))) for p in pages]
+
+
+def skipped_folder(inner):
+    """True for hidden files and folders that are not course material."""
+    return any(x.startswith((".", "~$")) or x in ("AI Drafts", "node_modules", "__pycache__") for x in inner)
 
 
 def give_file(source, target):
@@ -1289,7 +1296,7 @@ def give_file(source, target):
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         if kind in OFFICE:
-            target.with_name(target.name + ".txt").write_text(office_text(source), "utf-8")
+            target.with_name(target.name + ".txt").write_text("\n\n".join(office_pages(source)), "utf-8")
         else:
             shutil.copyfile(source, target)
     except (OSError, zipfile.BadZipFile) as e:
@@ -1303,7 +1310,7 @@ def give_notes(folder, target):
     found = []
     for path in folder.rglob("*"):
         inner = path.relative_to(folder).parts
-        if any(x.startswith((".", "~$")) or x in ("AI Drafts", "node_modules", "__pycache__") for x in inner):
+        if skipped_folder(inner):
             continue
         try:
             if path.is_file():
@@ -2000,10 +2007,260 @@ def cmd_calendar(_):
     print("Anyone with this link can see your deadlines, so do not share it. Get a new one each semester.")
 
 
+# ---------- searching course files ----------
+
+TEXT_FILES = {".txt", ".md", ".tex", ".py", ".r", ".rmd", ".ipynb"}
+FIND_FILES = 10                # files shown in one answer
+SEND_LIMIT_MB = 50             # Telegram's limit for bots
+
+
+def pdf_reader():
+    """What can read the text of a PDF here: the path of pdftotext, "pypdf", or None."""
+    tool = shutil.which("pdftotext")
+    return tool or ("pypdf" if importlib.util.find_spec("pypdf") else None)
+
+
+def pdf_pages(path, reader):
+    if reader == "pypdf":
+        import pypdf
+        return [page.extract_text() or "" for page in pypdf.PdfReader(path).pages]
+    with tempfile.TemporaryDirectory(prefix="find-") as tmp:
+        source = path
+        if not str(path).isascii():             # some Windows builds cannot open such names
+            source = Path(tmp) / "file.pdf"
+            shutil.copyfile(path, source)
+        r = subprocess.run([reader, "-enc", "UTF-8", str(source), "-"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=120, creationflags=NO_WINDOW)
+    if r.returncode:
+        raise BotError(r.stderr.decode("utf-8", "replace").strip()[:200] or "pdftotext failed")
+    return r.stdout.decode("utf-8", "replace").split("\f")
+
+
+def tidy(text):
+    """One line of plain characters, so that a phrase is found across line breaks and ligatures."""
+    text = unicodedata.normalize("NFKC", text.replace("\x00", ""))
+    return " ".join(re.sub(r"(\w)-\r?\n\s*(\w)", r"\1\2", text).split())
+
+
+def file_pages(path, reader):
+    """[(page number, text)] of a file. The number is 0 if the file has no pages."""
+    kind = path.suffix.lower()
+    if kind == ".pdf":
+        pages = enumerate(pdf_pages(path, reader), 1)
+    elif kind == ".pptx":
+        pages = enumerate(office_pages(path), 1)
+    elif kind == ".docx":
+        pages = [(0, "\n".join(office_pages(path)))]
+    else:
+        pages = [(0, path.read_text("utf-8", "replace"))]
+    return [(number, text) for number, text in ((n, tidy(t)) for n, t in pages) if text]
+
+
+def course_folders(cfg):
+    linked = [Path(p) for folders in cfg.get("course_folders", {}).values() for p in folders.values()]
+    return [download_folder(cfg), *linked]
+
+
+def saved_files(cfg):
+    """Every course file on this computer, as {path: course}."""
+    found, base = {}, download_folder(cfg)
+    for root in course_folders(cfg):
+        for path in root.rglob("*") if root.is_dir() else []:
+            inner = path.relative_to(root).parts
+            if skipped_folder(inner):
+                continue
+            try:
+                if path.is_file():
+                    # Usually semester/course/section/file, but the user may have moved the folders.
+                    coded = [x for x in inner[:-1] if re.match(r"[A-Z]{3,5}\s?\d{4}", x)]
+                    folder = coded[0] if coded else inner[1] if root == base and len(inner) > 2 else root.name
+                    found[path] = course_name({"fullname": folder})
+            except OSError:
+                pass
+    return found
+
+
+def open_index():
+    private_folder()
+    db = sqlite3.connect(DATA / "text.db", timeout=90)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                                         size INTEGER, changed INTEGER, state TEXT, reader TEXT);
+        CREATE TABLE IF NOT EXISTS pages(file INTEGER NOT NULL, page INTEGER NOT NULL, text TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS pages_file ON pages(file);
+    """)
+    return db
+
+
+def update_index(db, cfg, files, tell):
+    """Read new and changed files. The state is ok, empty (no text), failed, unread (no PDF reader) or name."""
+    known = {row[1]: row for row in db.execute("SELECT id,path,size,changed,state,reader FROM files")}
+    away = [r for r in course_folders(cfg) if not r.is_dir()]       # an unplugged drive, for example
+    for path, row in known.items():
+        if Path(path) not in files and not any(r in Path(path).parents for r in away):
+            db.execute("DELETE FROM pages WHERE file=?", (row[0],))
+            db.execute("DELETE FROM files WHERE id=?", (row[0],))
+    pdf, todo = pdf_reader(), []
+    for path in files:
+        kind = path.suffix.lower()
+        reader = pdf if kind == ".pdf" else "own" if kind in OFFICE or kind in TEXT_FILES else ""
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        old = known.get(str(path))
+        if not old or old[2:4] != (info.st_size, info.st_mtime_ns) or old[4] != "ok" and old[5] != reader:
+            todo.append((path, reader, info))
+    db.commit()
+    slow = sum(1 for _, reader, _ in todo if reader)
+    if slow > 20:
+        tell(f"📚 Reading {slow} new files first. This can take a few minutes, and the next search will be quick.")
+    for path, reader, info in todo:
+        pages, state = [], "name" if reader == "" else "unread"
+        if reader:
+            try:
+                pages = file_pages(path, reader)
+                state = "ok" if pages else "empty"
+            except PermissionError as e:        # open in another program: try again next time
+                log.warning("Not read: %s (%s)", path.name, e)
+                continue
+            except Exception as e:              # a damaged file must not stop the search
+                log.warning("Not read: %s (%s)", path.name, e)
+                state = "failed"
+        db.execute("INSERT INTO files(path,size,changed,state,reader) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE "
+                   "SET size=excluded.size, changed=excluded.changed, state=excluded.state, reader=excluded.reader",
+                   (str(path), info.st_size, info.st_mtime_ns, state, reader))
+        number = db.execute("SELECT id FROM files WHERE path=?", (str(path),)).fetchone()[0]
+        db.execute("DELETE FROM pages WHERE file=?", (number,))
+        db.executemany("INSERT INTO pages VALUES(?,?,?)", [(number, n, text) for n, text in pages])
+        db.commit()
+
+
+def word_start(text):
+    """Match at the start of a word: "ring" finds "rings" but not "string"."""
+    return ("(?<![a-z0-9])" if re.match(r"[a-z0-9]", text) else "") + re.escape(text)
+
+
+def search_index(db, files, query):
+    """[(file id, path, pages, snippet)], best first. Looks for the phrase, then for pages with all the words."""
+    query = tidy(query).lower()
+    ids = {row[0]: Path(row[1]) for row in db.execute("SELECT id,path FROM files") if Path(row[1]) in files}
+    words = [re.compile(word_start(w)) for w in query.split()]
+    named = {i for i, p in ids.items() if all(w.search(re.sub(r"[_\W]+", " ", p.stem.lower())) for w in words)}
+    for patterns in [[re.compile(word_start(query))], words]:
+        hits = {}
+        for number, page, text in db.execute("SELECT file,page,text FROM pages ORDER BY file,page"):
+            low = text.lower()
+            matches = [p.search(low) for p in patterns]
+            if number not in ids or not all(matches):
+                continue
+            pages, _ = hits.setdefault(number, ([], snippet(text, matches[0])))
+            pages.append(page)
+        if hits:
+            break
+    found = [(i, ids[i], *hits.get(i, ([], ""))) for i in ids if i in hits or i in named]
+    return sorted(found, key=lambda f: (f[0] not in named, -len(f[2]), f[1].name))
+
+
+def snippet(text, match):
+    start, end = max(0, match.start() - 60), match.end() + 90
+    before, after = text[start:match.start()], text[match.end():end]
+    if start:
+        before = "…" + before.partition(" ")[2]
+    if end < len(text):
+        after = after.rpartition(" ")[0] + "…"
+    return f"{html.escape(before)}<b>{html.escape(text[match.start():match.end()])}</b>{html.escape(after)}"
+
+
+def page_list(path, pages):
+    numbers = [str(p) for p in pages if p]
+    if not numbers:
+        return ""
+    word = "slide" if path.suffix.lower() == ".pptx" else "p."
+    return f", {word} {', '.join(numbers[:8])}" + (f" and {len(numbers) - 8} more" if len(numbers) > 8 else "")
+
+
+def find_report(db, files, query):
+    found = search_index(db, files, query)
+    title = f"🔎 <b>{esc(query, 100)}</b>"
+    lines = [f"{title}: {len(found)} file(s)" if found else f"{title}: nothing found in {len(files)} files."]
+    courses = {}
+    for hit in found[:FIND_FILES]:
+        courses.setdefault(files[hit[1]], []).append(hit)
+    for course, hits in courses.items():
+        lines += ["", f"📚 <b>{esc(course, 80)}</b>"]
+        for number, path, pages, text in hits:
+            lines.append(f"• {esc(path.name, 100)}{page_list(path, pages)} - /get_{number}")
+            if text:
+                lines.append(f"   “{text}”")
+    if len(found) > FIND_FILES:
+        lines += ["", f"…and {len(found) - FIND_FILES} more files. Add a word to narrow it down."]
+    states = {}
+    for path, state in db.execute("SELECT path,state FROM files"):
+        if Path(path) in files:
+            old = state == "name" and Path(path).suffix.lower() in (".doc", ".ppt")
+            states["old" if old else state] = states.get("old" if old else state, 0) + 1
+    if states.get("unread"):
+        python = "py -3" if os.name == "nt" else "python3"
+        lines += ["", f"⚠️ {states['unread']} PDF file(s) were searched by name only. To search inside them, run this "
+                      f"on your computer: <code>{python} -m pip install pypdf</code>"]
+    silent = [f"{states[key]} {what}" for key, what in (("empty", "scanned or without text"), ("old", "old .doc or .ppt"),
+                                                        ("failed", "damaged or locked")) if states.get(key)]
+    if silent:
+        lines += ["", f"Searched by name only: {', '.join(silent)}."]
+    return "\n".join(lines)
+
+
+def send_found(cfg, db, number):
+    """Send a file from an earlier search. Returns a message if that is not possible."""
+    row = db.execute("SELECT path FROM files WHERE id=?", (number,)).fetchone()
+    path = Path(row[0]) if row else None
+    if not path or path not in saved_files(cfg):
+        return "That file is no longer there. Search again with /find."
+    if path.stat().st_size > SEND_LIMIT_MB << 20:
+        return f"{esc(path.name)} is over {SEND_LIMIT_MB} MB, which Telegram does not accept. It is in {esc(str(path.parent), 300)}"
+    send_file(cfg, path, f"📄 {esc(path.name)}")
+    return None
+
+
+def cmd_find(args):
+    cfg, query = need_setup(), args.query or " ".join(args.words)
+
+    def tell(text):
+        show(text)
+        if args.telegram:
+            for part in split_lines(text):
+                tell_owner(cfg, part)
+    if not args.send and len(tidy(query)) < 2:
+        raise BotError("Give at least 2 characters to search for")
+    try:
+        if args.send:
+            with closing(open_index()) as db:
+                problem = send_found(cfg, db, args.send)
+            if problem:
+                tell(f"❗ {problem}")
+            return
+        with closing(sqlite3.connect(DATA / "find.db", timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError:
+                return tell("⏳ Another search is still running. Try again when it is done.")
+            files = saved_files(cfg)
+            if not files:
+                return tell(f"There are no course files in {esc(str(download_folder(cfg)), 300)} yet.")
+            with closing(open_index()) as db:
+                update_index(db, cfg, files, tell)
+                tell(find_report(db, files, query))
+    except Exception as e:
+        log.exception("Search failed")
+        tell(f"❗ That did not work: {esc(str(e) if isinstance(e, BotError) else 'see data/find.log on your PC', 300)}")
+
+
 # ---------- Telegram commands ----------
 
 HELP = """<b>UTM Moodle bot</b>
 /due - unfinished work in the next 2 weeks
+/find words - search your course files
 /scan - check Moodle now
 /mute name - stop reminders for an item
 /unmute name - turn them back on
@@ -2020,7 +2277,7 @@ CLAUDE_HELP = """
 
 
 def command_menu():
-    menu = {"due": "Unfinished work", "scan": "Check Moodle now"}
+    menu = {"due": "Unfinished work", "find": "Search your course files", "scan": "Check Moodle now"}
     if shutil.which("claude"):
         menu["guide"] = "How to do an assignment, how hard and how long"
         menu["draft"] = "Study draft for an assignment"
@@ -2111,6 +2368,14 @@ def answer(cfg, text):
     if command == "/scan":
         start_background("scan", "--telegram")
         return "🔍 Checking Moodle. I will tell you when it is done."
+    if command == "/find":
+        if len(tidy(rest)) < 2:
+            return "Send what to look for, for example:\n<code>/find residue theorem</code>"
+        start_background("find", "--telegram", f"--query={rest.strip()}")
+        return "🔎 Searching your course files..."
+    if re.fullmatch(r"/get_\d{1,9}", command):
+        start_background("find", "--telegram", f"--send={command[5:]}")
+        return "📤 Sending the file..."
     if command == "/settings":
         return settings_report(load_config())
     if command == "/folder":
@@ -2443,6 +2708,7 @@ def main(argv=None):
         "autodownload": (cmd_autodownload, "save new files at every scan"),
         "guide": (cmd_document, "how to do an assignment, how hard it is and how long it takes, using Claude Code"),
         "draft": (cmd_document, "write a study draft for an assignment, using Claude Code"),
+        "find": (cmd_find, "search inside your course files"),
         "calendar": (cmd_calendar, "get a link for Google Calendar"),
         "schedule": (cmd_schedule, "scan automatically"),
         "unschedule": (cmd_unschedule, "stop everything automatic"),
@@ -2468,6 +2734,10 @@ def main(argv=None):
         options[kind].add_argument("name", nargs="*", help="part of the name, or an id such as assign:12")
         options[kind].add_argument("--note", default="", help='anything Claude should know, such as "we are group 1"')
         options[kind].add_argument("--telegram", action="store_true", help="also send the result to Telegram")
+    options["find"].add_argument("words", nargs="*", help="a word or phrase")
+    options["find"].add_argument("--query", default="", help="the same, as one argument")
+    options["find"].add_argument("--send", type=int, metavar="ID", help="send a file found earlier to Telegram")
+    options["find"].add_argument("--telegram", action="store_true", help="also send the result to Telegram")
     options["listener"].add_argument("state", choices=["on", "off"])
     options["schedule"].add_argument("--hours", type=int, choices=range(1, 25), metavar="1-24",
                                      default=SCAN_EVERY_HOURS, help="hours between scans (default: 2)")
@@ -2475,7 +2745,7 @@ def main(argv=None):
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     # Windows cannot rotate a log that another process holds open, so the listener has its own.
-    setup_logging({"listen": "listener.log", "draft": "draft.log", "guide": "draft.log"}.get(args.command, "bot.log"))
+    setup_logging({"listen": "listener.log", "draft": "draft.log", "guide": "draft.log", "find": "find.log"}.get(args.command, "bot.log"))
     try:
         commands[args.command][0](args)
     except BotError as e:
