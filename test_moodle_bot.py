@@ -419,6 +419,19 @@ class BotTest(unittest.TestCase):
         FAKE.broken = set()
         self.assertEqual(self.scan(), "")            # a short failure is not worth a message
 
+    def test_due_warns_when_only_one_semester_is_unreadable(self):
+        cfg = bot.load_config()
+        cfg["sites"]["26272"] = {**cfg["sites"]["26271"], "url": bot.HOME + "/26272"}
+        bot.save_config(cfg)
+        real = bot.get_quizzes
+
+        def get_quizzes(site, courses):
+            if site["url"].endswith("26271"):
+                raise bot.MoodleError("nope", "bad")
+            return real(site, courses)
+        with mock.patch.object(bot, "get_quizzes", get_quizzes):
+            self.assertIn("may be incomplete", self.due()[0])
+
     def test_unreadable_course_is_named_unless_muted(self):
         FAKE.courses.append({"id": 2, "fullname": "Physics"})
         FAKE.contents[2] = []
