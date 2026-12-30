@@ -476,6 +476,51 @@ class BotTest(unittest.TestCase):
         with mock.patch.object(bot.time, "time", return_value=NOW + 9 * H):
             self.assertIn("probably off or asleep", self.ask("/status"))
 
+    def retry_due(self, now):
+        with bot.closing(bot.Store()) as store:
+            return bot.retry_due(store, bot.load_config(), now)
+
+    def test_network_failure_is_retried_with_growing_waits(self):
+        self.scan()
+        self.assertFalse(self.retry_due(NOW + D))
+        with mock.patch.object(bot, "get_courses", side_effect=bot.BotError("Network problem: x")):
+            bot.scan(NOW)
+            self.assertFalse(self.retry_due(NOW + 2 * 60))
+            self.assertTrue(self.retry_due(NOW + 3 * 60))
+            bot.scan(NOW + 3 * 60, retry=True)
+            self.assertFalse(self.retry_due(NOW + 8 * 60))
+            self.assertTrue(self.retry_due(NOW + 9 * 60))
+            FAKE.sent.clear()
+            for n in range(5):
+                bot.scan(NOW + n * H, retry=True)
+            self.assertEqual(FAKE.sent, [])         # retries alone never raise the alarm
+            self.assertIn("tries again by itself", self.ask("/status"))
+        FAKE.contents[1][0]["modules"].append(Fake.module(11, "Missed notes", "a.pdf"))
+        FAKE.sent.clear()
+        bot.scan(NOW + 6 * H, retry=True)
+        self.assertIn("Missed notes", "".join(FAKE.sent))
+        self.assertFalse(self.retry_due(NOW + D))
+
+    def test_other_failures_are_not_retried(self):
+        self.scan()
+        for error in (bot.MoodleError("invalidtoken", "bad"), bot.MoodleError("sitemaintenance", "bad"), KeyError("x")):
+            with self.subTest(error), mock.patch.object(bot, "get_courses", side_effect=error):
+                bot.scan(NOW)
+                self.assertFalse(self.retry_due(NOW + D))
+
+    def test_listener_retries_once_the_network_is_back(self):
+        class Stop(Exception):
+            pass
+        with mock.patch.object(bot, "get_courses", side_effect=bot.BotError("Network problem: x")):
+            bot.scan(NOW)
+        polls = [[], bot.BotError("Network problem: x"), [], [], Stop]      # the first answers setMyCommands
+        with mock.patch.object(bot, "telegram", side_effect=polls), mock.patch.object(bot.time, "sleep"), \
+                mock.patch.object(bot.time, "time", return_value=NOW + H), \
+                mock.patch.object(bot.subprocess, "Popen") as start, self.assertRaises(Stop):
+            bot.cmd_listen(None)
+        start.assert_called_once()                  # not again at the next poll
+        self.assertEqual(start.call_args[0][0][-2:], ["scan", "--retry"])
+
     def test_unexpected_errors_are_reported_too(self):
         self.scan()
         with mock.patch.object(bot, "check_quizzes", side_effect=KeyError("secret detail")):

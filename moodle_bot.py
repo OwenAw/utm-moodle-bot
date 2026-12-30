@@ -40,6 +40,7 @@ REMINDER_HOURS = (24, 72)      # remind when this much time (or less) is left
 OLD_SEMESTER_DAYS = 28         # keep checking the previous semester this long
 SCAN_EVERY_HOURS = 2           # default for the schedule command
 FAILURES_BEFORE_ALERT = 3      # about 6 hours at one scan per 2 hours
+RETRY_MINUTES = 3              # after a network failure; doubles each time
 MESSAGE_LIMIT = 3500           # Telegram allows 4096 characters
 NOTICE_LIMIT = 1500            # characters of a notice shown in a message
 DIGEST_DAYS = 7                # how far the morning summary looks ahead
@@ -1650,6 +1651,8 @@ def status_report(store, cfg, now):
         lines += ["", f"<b>{semester_name(code)}</b>"]
         if error:
             lines.append(f"❗ The last scan failed, {ago(now - error['at'])}: {esc(error['reason'])}")
+            if error.get("retry"):
+                lines.append("🔁 If Telegram commands are on, it tries again by itself.")
             if error["login"]:
                 lines.append(f"Run on your PC: <code>python moodle_bot.py login --semester {code}</code>")
         if last:
@@ -1668,7 +1671,16 @@ def status_report(store, cfg, now):
     return "\n".join(lines)
 
 
-def scan(now=None, telegram_reply=False):
+def retry_due(store, cfg, now):
+    """True if a network problem stopped the last scan and it is time to try again."""
+    for code in active_sites(cfg, now):
+        error = store.get(f"{code}:last_error") or {}
+        if error.get("retry") and now - error["at"] >= RETRY_MINUTES * 60 * 2 ** (error["tries"] - 1):
+            return True
+    return False
+
+
+def scan(now=None, telegram_reply=False, retry=False):
     now = int(now or time.time())
     cfg = load_config()
     if "telegram" not in cfg:
@@ -1700,12 +1712,17 @@ def scan(now=None, telegram_reply=False):
                 log.error("Scan of %s failed: %s", code, e, exc_info=not known)
                 reason = str(e) if known else "Unexpected error, see data/bot.log on your PC"
                 expired = isinstance(e, MoodleError) and e.code == "invalidtoken"
-                store.set(f"{code}:last_error", {"at": now, "reason": reason[:300], "login": expired})
+                tries = (store.get(f"{code}:last_error") or {}).get("tries", 0) + 1 if retry else 1
+                store.set(f"{code}:last_error", {
+                    "at": now, "reason": reason[:300], "login": expired, "tries": tries,
+                    "retry": known and not isinstance(e, MoodleError)})     # not for answers from Moodle itself
                 store.commit()
                 if expired:
                     alert_once(cfg, store, token_alert,
                                f"🔑 Your Moodle login for {semester_name(code)} has expired. Run on your PC:\n"
                                f"<code>python moodle_bot.py login --semester {code}</code>")
+                    continue
+                if retry:       # only regular scans count, or a short outage would raise the alarm
                     continue
                 count = (store.get(fails) or 0) + 1
                 store.set(fails, count)
@@ -1815,7 +1832,7 @@ def tell_owner(cfg, text):
 
 def cmd_scan(args):
     if not getattr(args, "telegram", False):
-        return run_scan()
+        return run_scan(retry=getattr(args, "retry", False))
     try:
         run_scan(telegram_reply=True)
     except Exception as e:
@@ -1824,7 +1841,7 @@ def cmd_scan(args):
         raise
 
 
-def run_scan(telegram_reply=False):
+def run_scan(telegram_reply=False, retry=False):
     private_folder()
     # An exclusive lock, released automatically even if the bot crashes.
     with closing(sqlite3.connect(DATA / "lock.db", timeout=0)) as lock:
@@ -1832,7 +1849,7 @@ def run_scan(telegram_reply=False):
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
             raise BotError("Another scan or download is already running. Try again in a few minutes") from None
-        if not scan(telegram_reply=telegram_reply):
+        if not scan(telegram_reply=telegram_reply, retry=retry):
             raise BotError("The scan had errors; see above or data/bot.log")
 
 
@@ -2080,6 +2097,19 @@ def handle_updates(cfg, updates):
                 log.error("Reply not sent: %s", e)
 
 
+def start_retry(cfg):
+    """Start a scan if the last one failed because of the network. Returns True if it did."""
+    try:
+        with closing(Store()) as store:
+            due = retry_due(store, cfg, int(time.time()))
+    except sqlite3.OperationalError:        # a scan is saving its results
+        return False
+    if due:
+        log.info("The last scan failed; trying again")
+        start_background("scan", "--retry")
+    return due
+
+
 def cmd_listen(_):
     need_setup()
     with closing(sqlite3.connect(DATA / "listen.db", timeout=0)) as lock:
@@ -2088,7 +2118,7 @@ def cmd_listen(_):
         except sqlite3.OperationalError:
             raise BotError("The listener is already running") from None
         log.info("Listening for Telegram commands")
-        offset, menu_set = 0, False
+        offset, menu_set, quiet_until = 0, False, 0
         while True:
             cfg = load_config()
             token = cfg["telegram"]["token"]
@@ -2101,6 +2131,9 @@ def cmd_listen(_):
                 log.warning("Listener: %s", e)
                 time.sleep(30)
                 continue
+            # Telegram answered, so the network is back.
+            if time.time() >= quiet_until and start_retry(cfg):
+                quiet_until = time.time() + RETRY_MINUTES * 60      # let that scan finish
             if updates:
                 offset = updates[-1]["update_id"] + 1
                 handle_updates(cfg, updates)
@@ -2319,6 +2352,7 @@ def main(argv=None):
     options = {name: sub.add_parser(name, help=text) for name, (_, text) in commands.items()}
     options["login"].add_argument("--semester", help="5-digit code, such as 26271")
     options["scan"].add_argument("--telegram", action="store_true", help="also report the result in Telegram")
+    options["scan"].add_argument("--retry", action="store_true", help="used by the bot after a network problem")
     options["due"].add_argument("--days", type=int, default=DUE_DAYS)
     options["mute"].add_argument("name", nargs="+", help="part of the name, or an id such as assign:12")
     options["unmute"].add_argument("name", nargs="+")
