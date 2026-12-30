@@ -798,24 +798,46 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.ask("/videos on", chat=999), "")
         self.assertEqual(bot.load_config(), before)
 
-    def test_folder_from_telegram(self):
+    def test_folder_is_only_shown_in_telegram(self):
+        before = bot.load_config()
+        out = self.ask(f"/folder {bot.DATA.parent}")
+        self.assertIn("savefolder", out)
+        self.assertEqual(bot.load_config(), before)
+
+    def test_bot_files_are_never_searched_or_sent(self):
+        root = bot.DATA.parent
+        (root / "notes.txt").write_text("contour")
+        self.set_config(download_folder=str(root))          # the bot is inside the download folder
+        out = self.find("config")
+        self.assertIn("nothing found", out)
+        self.assertIn("notes.txt", self.find("contour"))
+        with bot.closing(bot.open_index()) as db:           # not even if it was listed before
+            db.execute("INSERT INTO files(id,path) VALUES(99,?)", (str(bot.DATA / "config.json"),))
+            db.commit()
+        self.assertIn("no longer there", self.find("--send", "99"))
+        self.assertEqual(FAKE.files, [])
+        self.set_config(course_folders={"26271": {"1": str(bot.DATA)}}, download_folder=str(root / "none"))
+        self.assertIn("no course files", self.find("config"))
+        for private in (bot.DATA, bot.DATA / "x", Path(bot.__file__).parent):
+            self.assertIn("Nothing was changed", bot.change_folder(str(private)))
+
+    def test_change_the_download_folder(self):
         old, new = bot.DATA.parent / "old", bot.DATA.parent / "My Notes" / "Sem 1"
         self.set_config(download_folder=str(old), auto_download=True)
         old.mkdir()
         self.assertIn(str(old.name), self.ask("/folder"))
-        out = self.ask(f'/folder "{new}"')
+        out = bot.change_folder(f'"{new}"')
         self.assertIn("did not exist, so I made it", out)
         self.assertIn("move what is inside", out)
         self.assertEqual(Path(bot.load_config()["download_folder"]), new.resolve())
         self.assertEqual(list(new.iterdir()), [])
         self.assertIn("Sem 1", self.ask("/settings"))
-        self.assertIn("Already set", self.ask(f"/folder {new}"))
+        self.assertIn("Already set", bot.change_folder(str(new)))
         before = bot.load_config()
         (bot.DATA.parent / "file.txt").write_text("x")
         for bad in ("Notes", "../x", str(bot.DATA.parent / "file.txt"), str(bot.DATA.parent / "file.txt" / "x"), "/a\0b"):
             with self.subTest(bad):
-                self.assertIn("Nothing was changed", bot.answer(before, f"/folder {bad}"))
-        self.assertEqual(self.ask(f"/folder {old}", chat=999), "")
+                self.assertIn("Nothing was changed", bot.change_folder(bad))
         self.assertEqual(bot.load_config(), before)
 
     def test_moved_course_folder_is_used(self):
@@ -845,7 +867,8 @@ class BotTest(unittest.TestCase):
         self.prepare_files()
         self.scan()
         new = bot.DATA.parent / "new"
-        self.ask(f"/folder {new}")
+        with mock.patch.object(bot, "setup_logging"):
+            self.assertEqual(bot.main(["savefolder", str(new)]), 0)
         self.assertEqual(self.scan(), "")
         FAKE.contents[1][0]["modules"].append(Fake.module(11, "More", "n2.pdf"))
         FAKE.contents[1][0]["modules"][1]["contents"][0]["fileurl"] = (

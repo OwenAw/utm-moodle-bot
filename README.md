@@ -63,7 +63,7 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 | `/settings` | see your settings |
 | `/videos on` or `off` | include or leave out videos in downloads |
 | `/autodownload on` or `off` | save new files at every scan |
-| `/folder PATH` | change where files are saved; `/folder` shows the current place |
+| `/folder` | see where files are saved |
 | `/guide name` | how to do an assignment, how hard it is and how long it takes (PDF, see below) |
 | `/draft name` | write a study draft for an assignment (PDF, see below) |
 
@@ -81,6 +81,7 @@ Run these as `python moodle_bot.py <command>` in this folder.
 | `digest 8` | send the daily summary at 8:00; `digest off` stops it |
 | `download` | save files you do not have; add `--dry-run` to see them first, `--course NAME` for one course, or `--videos off` to leave out videos |
 | `download --folder PATH` | choose where files go (default: `UTM Notes` in your home folder) |
+| `savefolder PATH` | the same, without downloading; not possible from Telegram, because `/get_12` can send files from there |
 | `folder COURSE PATH` | use your own folder for a course; new files go into its `Moodle` subfolder |
 | `autodownload on` | save new files at every scan, and say in Telegram where they went |
 | `calendar` | get a private link that Google Calendar can subscribe to |
@@ -112,6 +113,7 @@ On your computer, use `python moodle_bot.py guide Assignment 2` or `draft Assign
 `/find residue theorem` lists the saved files and pages with that phrase, or with all of the words, and a line of text around it. Tap `/get_12` next to a file to have it sent to your phone (up to 50 MB). On your computer, use `python moodle_bot.py find residue theorem`.
 
 - It searches your download folder and the folders you linked, in PDF, Word, PowerPoint and text files. No AI is used, and only the answer and the files you ask for go through Telegram.
+- The bot's own folder, which holds your tokens, is never searched or sent.
 - PDFs need one extra program: `pdftotext`, which comes with TeX Live, MiKTeX and [poppler](https://poppler.freedesktop.org), or the Python package from `python -m pip install pypdf`.
 - The first search reads every file and can take a few minutes. After that, only new and changed files are read.
 - Scanned pages have no text to search, and formulas are often stored in a way that cannot be found. Old `.doc` and `.ppt` files, and files of other types, are found by name only.

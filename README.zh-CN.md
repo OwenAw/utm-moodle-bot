@@ -46,7 +46,7 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 | `/settings` | 查看设置 |
 | `/videos on` 或 `off` | 下载时包含或跳过视频 |
 | `/autodownload on` 或 `off` | 每次扫描时自动保存新文件 |
-| `/folder 路径` | 更改文件保存位置；只发 `/folder` 会显示目前的位置 |
+| `/folder` | 查看文件保存在哪里 |
 | `/guide 名称` | 作业指南：怎么做、多难、要多久（PDF，见下文） |
 | `/draft 名称` | 作业的学习草稿（PDF，见下文） |
 
@@ -64,6 +64,7 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 | `digest 8` | 每天 8:00 发送总结；`digest off` 关闭 |
 | `download` | 下载你还没有的文件；`--dry-run` 只预览，`--course 名称` 只下载一门课，`--videos off` 不下载视频 |
 | `download --folder 路径` | 选择保存位置（默认是用户文件夹里的 `UTM Notes`） |
+| `savefolder 路径` | 同上，但不会马上下载；不能在 Telegram 更改，因为 `/get_12` 可以发送里面的文件 |
 | `folder 课程 路径` | 使用你自己的课程文件夹，新文件会放进里面的 `Moodle` 子文件夹 |
 | `autodownload on` | 每次扫描时自动保存新文件，并在 Telegram 告诉你存在哪里 |
 | `calendar` | 取得可以在 Google Calendar 订阅的私人链接 |
@@ -94,7 +95,7 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 
 `/find residue theorem` 会列出哪些文件的第几页有这个词组（没有的话，就找同一页里包含所有词的），并附上前后文字。点文件旁边的 `/get_12`，bot 就把文件发到你的手机（最大 50 MB）。在电脑上用 `python moodle_bot.py find residue theorem`。
 
-- 搜索范围是下载文件夹和你链接的课程文件夹，支持 PDF、Word、PowerPoint 和文字文件。不使用 AI，只有搜索结果和你要的文件会经过 Telegram。
+- 搜索范围是下载文件夹和你链接的课程文件夹，支持 PDF、Word、PowerPoint 和文字文件。不使用 AI，只有搜索结果和你要的文件会经过 Telegram。bot 自己的文件夹（里面有 token）不会被搜索或发送。
 - 搜索 PDF 需要 `pdftotext`（TeX Live、MiKTeX 和 [poppler](https://poppler.freedesktop.org) 都有），或用 `python -m pip install pypdf` 安装 Python 包。
 - 第一次搜索要读取所有文件，可能需要几分钟。之后只读新的和改过的文件。
 - 扫描成图片的页面搜不到，数学公式也常常搜不到。旧的 `.doc`、`.ppt` 和其他类型的文件只能按文件名搜索。

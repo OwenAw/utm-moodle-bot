@@ -1951,6 +1951,11 @@ def cmd_download(args):
           + (f" {failed} failed; see data/bot.log." if failed else ""))
 
 
+def cmd_savefolder(args):
+    need_setup()
+    show(change_folder(" ".join(args.path)))
+
+
 def cmd_folder(args):
     """Link a course to a folder the user already has."""
     cfg = need_setup()
@@ -2061,8 +2066,14 @@ def course_folders(cfg):
     return [download_folder(cfg), *linked]
 
 
+def is_private(path):
+    """True inside the bot's own folders, which hold the Telegram and Moodle tokens."""
+    path = Path(path).resolve()
+    return any(own == path or own in path.parents for own in (DATA.resolve(), Path(__file__).resolve().parent))
+
+
 def saved_files(cfg):
-    """Every course file on this computer, as {path: course}."""
+    """Every course file on this computer, as {path: course}. Never the bot's own files: these can be sent."""
     found, base = {}, download_folder(cfg)
     for root in course_folders(cfg):
         for path in root.rglob("*") if root.is_dir() else []:
@@ -2070,7 +2081,7 @@ def saved_files(cfg):
             if skipped_folder(inner):
                 continue
             try:
-                if path.is_file():
+                if path.is_file() and not is_private(path):
                     # Usually semester/course/section/file, but the user may have moved the folders.
                     coded = [x for x in inner[:-1] if re.match(r"[A-Z]{3,5}\s?\d{4}", x)]
                     folder = coded[0] if coded else inner[1] if root == base and len(inner) > 2 else root.name
@@ -2269,7 +2280,7 @@ HELP = """<b>UTM Moodle bot</b>
 /settings - see your settings
 /videos on or off - download videos
 /autodownload on or off - save new files at every scan
-/folder path - change where files are saved"""
+/folder - see where files are saved"""
 CLAUDE_HELP = """
 /guide name - how to do it, how hard and how long (PDF)
 /draft name - write a study draft (PDF)
@@ -2304,7 +2315,7 @@ def settings_report(cfg):
         lines.append(f"   ({linked} course(s) use a folder of their own)")
     lines += [f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}",
               f"📋 Daily summary: {'off' if digest_hour is None else f'{digest_hour}:00'}",
-              "The scan and summary times can be changed on your computer."]
+              "The folder, scan and summary can be changed on your computer."]
     return "\n".join(lines)
 
 
@@ -2321,6 +2332,13 @@ def change_switch(command, state):
     return f"✅ Saved.\n\n{settings_report(cfg)}{note}"
 
 
+def folder_report(cfg):
+    """Only shown in Telegram, not changed there: /find and /get send files from this folder, so
+    whoever got into the Telegram account could otherwise fetch any file on the computer."""
+    return (f"📁 Files go to:\n<code>{esc(str(download_folder(cfg)), 500)}</code>\n\nTo change it, run on your "
+            "computer:\n<code>python moodle_bot.py savefolder PATH</code>")
+
+
 def change_folder(text):
     """Set where course files are saved. The folder is made now, so that a wrong path fails here and not later."""
     cfg = load_config()
@@ -2328,12 +2346,14 @@ def change_folder(text):
     now_at = f"Files go to:\n<code>{esc(str(download_folder(cfg)), 500)}</code>"
     if not text:
         example = r"D:\UTM Notes" if os.name == "nt" else "~/UTM Notes"
-        return f"📁 {now_at}\n\nTo change it, send the full path, for example:\n<code>/folder {example}</code>"
+        return f"📁 {now_at}\n\nTo change it, for example:\n<code>python moodle_bot.py savefolder \"{example}\"</code>"
     problem = None
     try:
         path = Path(text).expanduser()
         if not path.is_absolute():
-            problem = "Send the full path, starting with the drive or your home folder"
+            problem = "Give the full path, starting with the drive or your home folder"
+        elif is_private(path):
+            problem = "The bot's own folder holds your tokens, so choose another one"
         else:
             path = path.resolve()
             is_new = not path.exists()
@@ -2358,7 +2378,7 @@ def change_folder(text):
     if any(cfg.get("course_folders", {}).get(max(cfg["sites"]), {}).values()):
         lines.append("Courses with a folder of their own keep it.")
     if not cfg.get("auto_download"):
-        lines.append("Automatic downloads are off: /autodownload on")
+        lines.append("Automatic downloads are off. To turn them on: python moodle_bot.py autodownload on")
     return "\n".join(lines)
 
 
@@ -2379,7 +2399,7 @@ def answer(cfg, text):
     if command == "/settings":
         return settings_report(load_config())
     if command == "/folder":
-        return change_folder(rest)
+        return folder_report(load_config())
     if command in SWITCHES:
         return change_switch(command, rest)
     if command in ("/draft", "/guide"):
@@ -2704,6 +2724,7 @@ def main(argv=None):
         "status": (cmd_status, "show when Moodle was last checked, and what could not be read"),
         "digest": (cmd_digest, "daily deadline summary"),
         "download": (cmd_download, "save course files into folders"),
+        "savefolder": (cmd_savefolder, "see or change where course files are saved"),
         "folder": (cmd_folder, "use your own folder for a course"),
         "autodownload": (cmd_autodownload, "save new files at every scan"),
         "guide": (cmd_document, "how to do an assignment, how hard it is and how long it takes, using Claude Code"),
@@ -2727,6 +2748,7 @@ def main(argv=None):
     options["download"].add_argument("--folder", help="where to save files (remembered)")
     options["download"].add_argument("--dry-run", action="store_true", help="only show what is missing")
     options["download"].add_argument("--videos", choices=["on", "off"], help="include videos (remembered)")
+    options["savefolder"].add_argument("path", nargs="*", help="the full path of the folder")
     options["folder"].add_argument("course", nargs="?", help="part of the course name")
     options["folder"].add_argument("path", nargs="?", help="your folder, or off")
     options["autodownload"].add_argument("state", choices=["on", "off"])
