@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**[5 步安装教程](#安装教程)** · [它会通知什么](#它会通知什么) · [Telegram 指令](#在-telegram-使用)
+**[5 步安装教程](#安装教程)** · [用 AI 安装](#用-ai-快速安装) · [它会通知什么](#它会通知什么) · [Telegram 指令](#在-telegram-使用)
 
 UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑上运行，只需要 Python 3.9 或更新版本，不会在 Moodle 上提交或发布任何东西。
 
@@ -11,6 +11,24 @@ UTM e-learning 有更新时，用 Telegram 通知你。它在你自己的电脑�
 ## 安装教程
 
 大约需要 10 分钟。你需要一台常用的电脑、手机上的 Telegram，以及 UTM e-learning 的账号。不需要会写程序。
+
+### 用 AI 快速安装
+
+如果你有能在电脑上运行指令的 AI 工具，例如 Claude Code、Codex 或 Gemini CLI，把下面这段贴给它。只能聊天的 AI 网页没办法帮你安装，但可以带你走下面的手动步骤。
+
+```text
+请帮我在电脑上安装这个 bot：https://github.com/OwenAw/utm-moodle-bot
+
+1. 先读 README，再检查有没有 Python 3.9 或更新版本。安装任何东西之前先问我。
+2. 把项目下载到“文档”里一个叫 utm-moodle-bot 的固定文件夹。如果文件夹已经存在，先问我，绝对不要删除或覆盖里面的 data 文件夹。
+3. 教我在 Telegram 用 @BotFather 建立自己的 bot，等我说拿到 token 了再继续。
+4. 打开一个我可以输入的新终端窗口来运行设置程序：Windows 用 setup.bat，macOS 和 Linux 用 "sh setup.sh"。向我解释它会问的每个问题，由我自己回答。
+5. 我说完成后，运行 "python moodle_bot.py status"，告诉我有没有成功。
+
+不要问我 Telegram token 或 UTM 密码，也不要读取、显示或上传 data 文件夹里的任何内容。我只会在设置窗口里输入它们。
+```
+
+**不要把 token 或 UTM 密码贴到 AI 聊天里**，就算它问你也不要。只在设置窗口里输入。
 
 ### 1. 安装 Python
 

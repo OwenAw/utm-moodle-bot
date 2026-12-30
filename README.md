@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**[Set it up in 5 steps](#set-up)** · [What it tells you](#what-it-tells-you) · [Commands](#in-telegram)
+**[Set it up in 5 steps](#set-up)** · [Set it up with AI](#quick-setup-with-ai) · [What it tells you](#what-it-tells-you) · [Commands](#in-telegram)
 
 Sends you a Telegram message when something changes on UTM e-learning. It runs on your own computer, needs only Python 3.9 or newer, and never submits or posts anything to Moodle.
 
@@ -27,6 +27,24 @@ Unofficial: not affiliated with or endorsed by Universiti Teknologi Malaysia.
 ## Set up
 
 It takes about 10 minutes. You need a computer you use often, Telegram on your phone, and your UTM e-learning login. You do not need to know how to code.
+
+### Quick setup with AI
+
+If you have an AI tool that can run commands on your computer, such as Claude Code, Codex or Gemini CLI, paste this into it. A chat website alone cannot install the bot, but it can guide you through the manual steps below.
+
+```text
+Help me set up this bot on my computer: https://github.com/OwenAw/utm-moodle-bot
+
+1. Read the README first, then check that Python 3.9 or newer is installed. Ask me before installing anything.
+2. Download the project into a permanent folder called utm-moodle-bot in my Documents. If that folder already exists, ask me first, and never delete or overwrite its "data" folder.
+3. Tell me how to create my own bot with @BotFather in Telegram, and wait until I say I have the token.
+4. Open the setup in a NEW terminal window that I can type in: setup.bat on Windows, or "sh setup.sh" on macOS and Linux. Explain each question it will ask. I will answer them myself.
+5. When I say it is finished, run "python moodle_bot.py status" and tell me whether it works.
+
+Never ask me for my Telegram token or UTM password, and never read, print or upload anything in the "data" folder. I will type them only in the setup window.
+```
+
+**Never paste your token or UTM password into the AI chat**, even if it asks. Type them only in the setup window.
 
 ### 1. Install Python
 
