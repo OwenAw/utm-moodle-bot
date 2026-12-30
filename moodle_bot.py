@@ -7,6 +7,7 @@ import argparse
 import getpass
 import hashlib
 import html
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +42,7 @@ REMINDER_HOURS = (24, 72)      # remind when this much time (or less) is left
 OLD_SEMESTER_DAYS = 28         # keep checking the previous semester this long
 SCAN_EVERY_HOURS = 2           # default for the schedule command
 FAILURES_BEFORE_ALERT = 3      # about 6 hours at one scan per 2 hours
+RETRY_MINUTES = 3              # after a network failure; doubles each time
 MESSAGE_LIMIT = 3500           # Telegram allows 4096 characters
 NOTICE_LIMIT = 1500            # characters of a notice shown in a message
 DIGEST_DAYS = 7                # how far the morning summary looks ahead
@@ -698,7 +701,7 @@ def optional(what, fetch, *args, problems=None):
     try:
         result = fetch(*args)
         if problems is not None:
-            problems[what] = None
+            problems.setdefault(what, None)     # another semester may have failed
         return result
     except MoodleError as e:
         if e.code == "invalidtoken":
@@ -1103,8 +1106,7 @@ def download_files(store, code, site, cfg, files, seconds=None, dry_run=False):
                 continue
             base = base / "Moodle"
         else:
-            base = (download_folder(cfg) / safe_name(semester_name(code).replace("/", "-"))
-                    / safe_name(course.get("fullname") or course.get("shortname") or "Course"))
+            base = course_home(cfg, code, course)
         folder = base.joinpath(safe_name(section, 50), *(safe_name(x, 40) for x in inner))
         name = Path(safe_name(filename, 200))
         stem, suffix = name.stem[:80].strip(" ."), name.suffix[:12]
@@ -1140,6 +1142,23 @@ def saved_message(paths):
 
 def download_folder(cfg):
     return Path(cfg.get("download_folder") or Path.home() / "UTM Notes")
+
+
+def course_home(cfg, code, course):
+    """Where the bot keeps a course: semester/course, or the same course folder if the user moved it nearby."""
+    base = download_folder(cfg)
+    name = safe_name(course.get("fullname") or course.get("shortname") or "Course")
+    usual = base / safe_name(semester_name(code).replace("/", "-")) / name
+    if (base / name).is_dir():
+        return base / name
+    if usual.is_dir():
+        return usual
+    try:        # other semesters' folders are left alone, because a course can be taken twice
+        moved = [f / name for f in base.iterdir()
+                 if not re.fullmatch(r"\d{4}-\d{4} Sem \d", f.name) and (f / name).is_dir()]
+    except OSError:
+        moved = []
+    return moved[0] if len(moved) == 1 else usual
 
 
 # ---------- assignment drafts ----------
@@ -1255,13 +1274,18 @@ OFFICE = {".docx": r"word/document\.xml", ".pptx": r"ppt/slides/slide\d+\.xml"}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def office_text(path):
-    """The plain text of a Word or PowerPoint file."""
+def office_pages(path):
+    """The plain text of a Word file, or of each slide of a PowerPoint file."""
     with zipfile.ZipFile(path) as z:
         parts = [n for n in z.namelist() if re.fullmatch(OFFICE[path.suffix.lower()], n)]
         parts.sort(key=lambda n: (len(n), n))
         pages = [z.read(n).decode("utf-8", "replace") for n in parts]
-    return "\n\n".join(html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</[aw]:p>", "\n", p))) for p in pages)
+    return [html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</[aw]:p>", "\n", p))) for p in pages]
+
+
+def skipped_folder(inner):
+    """True for hidden files and folders that are not course material."""
+    return any(x.startswith((".", "~$")) or x in ("AI Drafts", "node_modules", "__pycache__") for x in inner)
 
 
 def give_file(source, target):
@@ -1272,7 +1296,7 @@ def give_file(source, target):
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         if kind in OFFICE:
-            target.with_name(target.name + ".txt").write_text(office_text(source), "utf-8")
+            target.with_name(target.name + ".txt").write_text("\n\n".join(office_pages(source)), "utf-8")
         else:
             shutil.copyfile(source, target)
     except (OSError, zipfile.BadZipFile) as e:
@@ -1286,7 +1310,7 @@ def give_notes(folder, target):
     found = []
     for path in folder.rglob("*"):
         inner = path.relative_to(folder).parts
-        if any(x.startswith((".", "~$")) or x in ("AI Drafts", "node_modules", "__pycache__") for x in inner):
+        if skipped_folder(inner):
             continue
         try:
             if path.is_file():
@@ -1487,8 +1511,7 @@ def write_document(kind, cfg, code, course, a, note=""):
     """Collect the material, ask Claude, save the result. Returns (path, facts, warnings)."""
     site, warnings = cfg["sites"][code], []
     linked = linked_folder(cfg, code, course)
-    home = linked or (download_folder(cfg) / safe_name(semester_name(code).replace("/", "-"))
-                      / safe_name(course.get("fullname") or "Course"))
+    home = linked or course_home(cfg, code, course)
     if linked and not linked.is_dir():
         raise BotError(f"Course folder not found: {linked}")
     with tempfile.TemporaryDirectory(prefix="draft-") as tmp:
@@ -1650,6 +1673,8 @@ def status_report(store, cfg, now):
         lines += ["", f"<b>{semester_name(code)}</b>"]
         if error:
             lines.append(f"❗ The last scan failed, {ago(now - error['at'])}: {esc(error['reason'])}")
+            if error.get("retry"):
+                lines.append("🔁 If Telegram commands are on, it tries again by itself.")
             if error["login"]:
                 lines.append(f"Run on your PC: <code>python moodle_bot.py login --semester {code}</code>")
         if last:
@@ -1668,7 +1693,16 @@ def status_report(store, cfg, now):
     return "\n".join(lines)
 
 
-def scan(now=None, telegram_reply=False):
+def retry_due(store, cfg, now):
+    """True if a network problem stopped the last scan and it is time to try again."""
+    for code in active_sites(cfg, now):
+        error = store.get(f"{code}:last_error") or {}
+        if error.get("retry") and now - error["at"] >= RETRY_MINUTES * 60 * 2 ** (error["tries"] - 1):
+            return True
+    return False
+
+
+def scan(now=None, telegram_reply=False, retry=False):
     now = int(now or time.time())
     cfg = load_config()
     if "telegram" not in cfg:
@@ -1700,12 +1734,17 @@ def scan(now=None, telegram_reply=False):
                 log.error("Scan of %s failed: %s", code, e, exc_info=not known)
                 reason = str(e) if known else "Unexpected error, see data/bot.log on your PC"
                 expired = isinstance(e, MoodleError) and e.code == "invalidtoken"
-                store.set(f"{code}:last_error", {"at": now, "reason": reason[:300], "login": expired})
+                tries = (store.get(f"{code}:last_error") or {}).get("tries", 0) + 1 if retry else 1
+                store.set(f"{code}:last_error", {
+                    "at": now, "reason": reason[:300], "login": expired, "tries": tries,
+                    "retry": known and not isinstance(e, MoodleError)})     # not for answers from Moodle itself
                 store.commit()
                 if expired:
                     alert_once(cfg, store, token_alert,
                                f"🔑 Your Moodle login for {semester_name(code)} has expired. Run on your PC:\n"
                                f"<code>python moodle_bot.py login --semester {code}</code>")
+                    continue
+                if retry:       # only regular scans count, or a short outage would raise the alarm
                     continue
                 count = (store.get(fails) or 0) + 1
                 store.set(fails, count)
@@ -1815,7 +1854,7 @@ def tell_owner(cfg, text):
 
 def cmd_scan(args):
     if not getattr(args, "telegram", False):
-        return run_scan()
+        return run_scan(retry=getattr(args, "retry", False))
     try:
         run_scan(telegram_reply=True)
     except Exception as e:
@@ -1824,7 +1863,7 @@ def cmd_scan(args):
         raise
 
 
-def run_scan(telegram_reply=False):
+def run_scan(telegram_reply=False, retry=False):
     private_folder()
     # An exclusive lock, released automatically even if the bot crashes.
     with closing(sqlite3.connect(DATA / "lock.db", timeout=0)) as lock:
@@ -1832,7 +1871,7 @@ def run_scan(telegram_reply=False):
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
             raise BotError("Another scan or download is already running. Try again in a few minutes") from None
-        if not scan(telegram_reply=telegram_reply):
+        if not scan(telegram_reply=telegram_reply, retry=retry):
             raise BotError("The scan had errors; see above or data/bot.log")
 
 
@@ -1912,6 +1951,11 @@ def cmd_download(args):
           + (f" {failed} failed; see data/bot.log." if failed else ""))
 
 
+def cmd_savefolder(args):
+    need_setup()
+    show(change_folder(" ".join(args.path)))
+
+
 def cmd_folder(args):
     """Link a course to a folder the user already has."""
     cfg = need_setup()
@@ -1968,10 +2012,266 @@ def cmd_calendar(_):
     print("Anyone with this link can see your deadlines, so do not share it. Get a new one each semester.")
 
 
+# ---------- searching course files ----------
+
+TEXT_FILES = {".txt", ".md", ".tex", ".py", ".r", ".rmd", ".ipynb"}
+FIND_FILES = 10                # files shown in one answer
+SEND_LIMIT_MB = 50             # Telegram's limit for bots
+
+
+def pdf_reader():
+    """What can read the text of a PDF here: the path of pdftotext, "pypdf", or None."""
+    tool = shutil.which("pdftotext")
+    return tool or ("pypdf" if importlib.util.find_spec("pypdf") else None)
+
+
+def pdf_pages(path, reader):
+    if reader == "pypdf":
+        import pypdf
+        return [page.extract_text() or "" for page in pypdf.PdfReader(path).pages]
+    with tempfile.TemporaryDirectory(prefix="find-") as tmp:
+        source = path
+        if not str(path).isascii():             # some Windows builds cannot open such names
+            source = Path(tmp) / "file.pdf"
+            shutil.copyfile(path, source)
+        r = subprocess.run([reader, "-enc", "UTF-8", str(source), "-"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=120, creationflags=NO_WINDOW)
+    if r.returncode:
+        raise BotError(r.stderr.decode("utf-8", "replace").strip()[:200] or "pdftotext failed")
+    return r.stdout.decode("utf-8", "replace").split("\f")
+
+
+def tidy(text):
+    """One line of plain characters, so that a phrase is found across line breaks and ligatures."""
+    text = unicodedata.normalize("NFKC", text.replace("\x00", ""))
+    return " ".join(re.sub(r"(\w)-\r?\n\s*(\w)", r"\1\2", text).split())
+
+
+def file_pages(path, reader):
+    """[(page number, text)] of a file. The number is 0 if the file has no pages."""
+    kind = path.suffix.lower()
+    if kind == ".pdf":
+        pages = enumerate(pdf_pages(path, reader), 1)
+    elif kind == ".pptx":
+        pages = enumerate(office_pages(path), 1)
+    elif kind == ".docx":
+        pages = [(0, "\n".join(office_pages(path)))]
+    else:
+        pages = [(0, path.read_text("utf-8", "replace"))]
+    return [(number, text) for number, text in ((n, tidy(t)) for n, t in pages) if text]
+
+
+def course_folders(cfg):
+    linked = [Path(p) for folders in cfg.get("course_folders", {}).values() for p in folders.values()]
+    return [download_folder(cfg), *linked]
+
+
+def is_private(path):
+    """True inside the bot's own folders, which hold the Telegram and Moodle tokens."""
+    path = Path(path).resolve()
+    return any(own == path or own in path.parents for own in (DATA.resolve(), Path(__file__).resolve().parent))
+
+
+def saved_files(cfg):
+    """Every course file on this computer, as {path: course}. Never the bot's own files: these can be sent."""
+    found, base = {}, download_folder(cfg)
+    for root in course_folders(cfg):
+        for path in root.rglob("*") if root.is_dir() else []:
+            inner = path.relative_to(root).parts
+            if skipped_folder(inner):
+                continue
+            try:
+                if path.is_file() and not is_private(path):
+                    # Usually semester/course/section/file, but the user may have moved the folders.
+                    coded = [x for x in inner[:-1] if re.match(r"[A-Z]{3,5}\s?\d{4}", x)]
+                    folder = coded[0] if coded else inner[1] if root == base and len(inner) > 2 else root.name
+                    found[path] = course_name({"fullname": folder})
+            except OSError:
+                pass
+    return found
+
+
+def open_index():
+    private_folder()
+    db = sqlite3.connect(DATA / "text.db", timeout=90)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                                         size INTEGER, changed INTEGER, state TEXT, reader TEXT);
+        CREATE TABLE IF NOT EXISTS pages(file INTEGER NOT NULL, page INTEGER NOT NULL, text TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS pages_file ON pages(file);
+    """)
+    return db
+
+
+def update_index(db, cfg, files, tell):
+    """Read new and changed files. The state is ok, empty (no text), failed, unread (no PDF reader) or name."""
+    known = {row[1]: row for row in db.execute("SELECT id,path,size,changed,state,reader FROM files")}
+    away = [r for r in course_folders(cfg) if not r.is_dir()]       # an unplugged drive, for example
+    for path, row in known.items():
+        if Path(path) not in files and not any(r in Path(path).parents for r in away):
+            db.execute("DELETE FROM pages WHERE file=?", (row[0],))
+            db.execute("DELETE FROM files WHERE id=?", (row[0],))
+    pdf, todo = pdf_reader(), []
+    for path in files:
+        kind = path.suffix.lower()
+        reader = pdf if kind == ".pdf" else "own" if kind in OFFICE or kind in TEXT_FILES else ""
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        old = known.get(str(path))
+        if not old or old[2:4] != (info.st_size, info.st_mtime_ns) or old[4] != "ok" and old[5] != reader:
+            todo.append((path, reader, info))
+    db.commit()
+    slow = sum(1 for _, reader, _ in todo if reader)
+    if slow > 20:
+        tell(f"📚 Reading {slow} new files first. This can take a few minutes, and the next search will be quick.")
+    for path, reader, info in todo:
+        pages, state = [], "name" if reader == "" else "unread"
+        if reader:
+            try:
+                pages = file_pages(path, reader)
+                state = "ok" if pages else "empty"
+            except PermissionError as e:        # open in another program: try again next time
+                log.warning("Not read: %s (%s)", path.name, e)
+                continue
+            except Exception as e:              # a damaged file must not stop the search
+                log.warning("Not read: %s (%s)", path.name, e)
+                state = "failed"
+        db.execute("INSERT INTO files(path,size,changed,state,reader) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE "
+                   "SET size=excluded.size, changed=excluded.changed, state=excluded.state, reader=excluded.reader",
+                   (str(path), info.st_size, info.st_mtime_ns, state, reader))
+        number = db.execute("SELECT id FROM files WHERE path=?", (str(path),)).fetchone()[0]
+        db.execute("DELETE FROM pages WHERE file=?", (number,))
+        db.executemany("INSERT INTO pages VALUES(?,?,?)", [(number, n, text) for n, text in pages])
+        db.commit()
+
+
+def word_start(text):
+    """Match at the start of a word: "ring" finds "rings" but not "string"."""
+    return ("(?<![a-z0-9])" if re.match(r"[a-z0-9]", text) else "") + re.escape(text)
+
+
+def search_index(db, files, query):
+    """[(file id, path, pages, snippet)], best first. Looks for the phrase, then for pages with all the words."""
+    query = tidy(query).lower()
+    ids = {row[0]: Path(row[1]) for row in db.execute("SELECT id,path FROM files") if Path(row[1]) in files}
+    words = [re.compile(word_start(w)) for w in query.split()]
+    named = {i for i, p in ids.items() if all(w.search(re.sub(r"[_\W]+", " ", p.stem.lower())) for w in words)}
+    for patterns in [[re.compile(word_start(query))], words]:
+        hits = {}
+        for number, page, text in db.execute("SELECT file,page,text FROM pages ORDER BY file,page"):
+            low = text.lower()
+            matches = [p.search(low) for p in patterns]
+            if number not in ids or not all(matches):
+                continue
+            pages, _ = hits.setdefault(number, ([], snippet(text, matches[0])))
+            pages.append(page)
+        if hits:
+            break
+    found = [(i, ids[i], *hits.get(i, ([], ""))) for i in ids if i in hits or i in named]
+    return sorted(found, key=lambda f: (f[0] not in named, -len(f[2]), f[1].name))
+
+
+def snippet(text, match):
+    start, end = max(0, match.start() - 60), match.end() + 90
+    before, after = text[start:match.start()], text[match.end():end]
+    if start:
+        before = "…" + before.partition(" ")[2]
+    if end < len(text):
+        after = after.rpartition(" ")[0] + "…"
+    return f"{html.escape(before)}<b>{html.escape(text[match.start():match.end()])}</b>{html.escape(after)}"
+
+
+def page_list(path, pages):
+    numbers = [str(p) for p in pages if p]
+    if not numbers:
+        return ""
+    word = "slide" if path.suffix.lower() == ".pptx" else "p."
+    return f", {word} {', '.join(numbers[:8])}" + (f" and {len(numbers) - 8} more" if len(numbers) > 8 else "")
+
+
+def find_report(db, files, query):
+    found = search_index(db, files, query)
+    title = f"🔎 <b>{esc(query, 100)}</b>"
+    lines = [f"{title}: {len(found)} file(s)" if found else f"{title}: nothing found in {len(files)} files."]
+    courses = {}
+    for hit in found[:FIND_FILES]:
+        courses.setdefault(files[hit[1]], []).append(hit)
+    for course, hits in courses.items():
+        lines += ["", f"📚 <b>{esc(course, 80)}</b>"]
+        for number, path, pages, text in hits:
+            lines.append(f"• {esc(path.name, 100)}{page_list(path, pages)} - /get_{number}")
+            if text:
+                lines.append(f"   “{text}”")
+    if len(found) > FIND_FILES:
+        lines += ["", f"…and {len(found) - FIND_FILES} more files. Add a word to narrow it down."]
+    states = {}
+    for path, state in db.execute("SELECT path,state FROM files"):
+        if Path(path) in files:
+            old = state == "name" and Path(path).suffix.lower() in (".doc", ".ppt")
+            states["old" if old else state] = states.get("old" if old else state, 0) + 1
+    if states.get("unread"):
+        python = "py -3" if os.name == "nt" else "python3"
+        lines += ["", f"⚠️ {states['unread']} PDF file(s) were searched by name only. To search inside them, run this "
+                      f"on your computer: <code>{python} -m pip install pypdf</code>"]
+    silent = [f"{states[key]} {what}" for key, what in (("empty", "scanned or without text"), ("old", "old .doc or .ppt"),
+                                                        ("failed", "damaged or locked")) if states.get(key)]
+    if silent:
+        lines += ["", f"Searched by name only: {', '.join(silent)}."]
+    return "\n".join(lines)
+
+
+def send_found(cfg, db, number):
+    """Send a file from an earlier search. Returns a message if that is not possible."""
+    row = db.execute("SELECT path FROM files WHERE id=?", (number,)).fetchone()
+    path = Path(row[0]) if row else None
+    if not path or path not in saved_files(cfg):
+        return "That file is no longer there. Search again with /find."
+    if path.stat().st_size > SEND_LIMIT_MB << 20:
+        return f"{esc(path.name)} is over {SEND_LIMIT_MB} MB, which Telegram does not accept. It is in {esc(str(path.parent), 300)}"
+    send_file(cfg, path, f"📄 {esc(path.name)}")
+    return None
+
+
+def cmd_find(args):
+    cfg, query = need_setup(), args.query or " ".join(args.words)
+
+    def tell(text):
+        show(text)
+        if args.telegram:
+            for part in split_lines(text):
+                tell_owner(cfg, part)
+    if not args.send and len(tidy(query)) < 2:
+        raise BotError("Give at least 2 characters to search for")
+    try:
+        if args.send:
+            with closing(open_index()) as db:
+                problem = send_found(cfg, db, args.send)
+            if problem:
+                tell(f"❗ {problem}")
+            return
+        with closing(sqlite3.connect(DATA / "find.db", timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError:
+                return tell("⏳ Another search is still running. Try again when it is done.")
+            files = saved_files(cfg)
+            if not files:
+                return tell(f"There are no course files in {esc(str(download_folder(cfg)), 300)} yet.")
+            with closing(open_index()) as db:
+                update_index(db, cfg, files, tell)
+                tell(find_report(db, files, query))
+    except Exception as e:
+        log.exception("Search failed")
+        tell(f"❗ That did not work: {esc(str(e) if isinstance(e, BotError) else 'see data/find.log on your PC', 300)}")
+
+
 # ---------- Telegram commands ----------
 
 HELP = """<b>UTM Moodle bot</b>
 /due - unfinished work in the next 2 weeks
+/find words - search your course files
 /scan - check Moodle now
 /mute name - stop reminders for an item
 /unmute name - turn them back on
@@ -1979,7 +2279,8 @@ HELP = """<b>UTM Moodle bot</b>
 /status - see if everything is being checked
 /settings - see your settings
 /videos on or off - download videos
-/autodownload on or off - save new files at every scan"""
+/autodownload on or off - save new files at every scan
+/folder - see where files are saved"""
 CLAUDE_HELP = """
 /guide name - how to do it, how hard and how long (PDF)
 /draft name - write a study draft (PDF)
@@ -1987,7 +2288,7 @@ CLAUDE_HELP = """
 
 
 def command_menu():
-    menu = {"due": "Unfinished work", "scan": "Check Moodle now"}
+    menu = {"due": "Unfinished work", "find": "Search your course files", "scan": "Check Moodle now"}
     if shutil.which("claude"):
         menu["guide"] = "How to do an assignment, how hard and how long"
         menu["draft"] = "Study draft for an assignment"
@@ -2009,7 +2310,7 @@ def settings_report(cfg):
     lines = ["⚙️ <b>Settings</b>",
              f"💾 Automatic downloads: <b>{'on' if auto else 'off'}</b> - /autodownload {'off' if auto else 'on'}",
              f"🎬 Videos: <b>{'on' if videos else 'off'}</b> - /videos {'off' if videos else 'on'}",
-             f"📁 Files go to: {esc(str(download_folder(cfg)))}"]
+             f"📁 Files go to: <code>{esc(str(download_folder(cfg)), 500)}</code> - /folder"]
     if linked:
         lines.append(f"   ({linked} course(s) use a folder of their own)")
     lines += [f"🔍 Automatic scan: {f'every {hours} hour(s)' if hours else 'off'}",
@@ -2031,14 +2332,74 @@ def change_switch(command, state):
     return f"✅ Saved.\n\n{settings_report(cfg)}{note}"
 
 
+def folder_report(cfg):
+    """Only shown in Telegram, not changed there: /find and /get send files from this folder, so
+    whoever got into the Telegram account could otherwise fetch any file on the computer."""
+    return (f"📁 Files go to:\n<code>{esc(str(download_folder(cfg)), 500)}</code>\n\nTo change it, run on your "
+            "computer:\n<code>python moodle_bot.py savefolder PATH</code>")
+
+
+def change_folder(text):
+    """Set where course files are saved. The folder is made now, so that a wrong path fails here and not later."""
+    cfg = load_config()
+    text = text.strip().strip('"“”').strip()
+    now_at = f"Files go to:\n<code>{esc(str(download_folder(cfg)), 500)}</code>"
+    if not text:
+        example = r"D:\UTM Notes" if os.name == "nt" else "~/UTM Notes"
+        return f"📁 {now_at}\n\nTo change it, for example:\n<code>python moodle_bot.py savefolder \"{example}\"</code>"
+    problem = None
+    try:
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            problem = "Give the full path, starting with the drive or your home folder"
+        elif is_private(path):
+            problem = "The bot's own folder holds your tokens, so choose another one"
+        else:
+            path = path.resolve()
+            is_new = not path.exists()
+            path.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=path):
+                pass
+    except (OSError, ValueError, RuntimeError) as e:
+        problem = f"That folder cannot be used ({getattr(e, 'strerror', None) or e})"
+    if problem:
+        return f"❗ {esc(problem, 300)}. Nothing was changed.\n\n{now_at}"
+    old = download_folder(cfg)
+    if path == old:
+        return f"📁 Already set. {now_at}"
+    cfg["download_folder"] = str(path)
+    save_config(cfg)
+    lines = [f"✅ Saved. New files go to:\n<code>{esc(str(path), 500)}</code>"]
+    if is_new:
+        lines.append("This folder did not exist, so I made it.")
+    if old.is_dir():
+        lines.append(f"\nFiles you already have stay in <code>{esc(str(old), 500)}</code> and are not downloaded "
+                     "again. If you want them together, move what is inside to the new folder.")
+    if any(cfg.get("course_folders", {}).get(max(cfg["sites"]), {}).values()):
+        lines.append("Courses with a folder of their own keep it.")
+    if not cfg.get("auto_download"):
+        lines.append("Automatic downloads are off. To turn them on: python moodle_bot.py autodownload on")
+    return "\n".join(lines)
+
+
 def answer(cfg, text):
     command, _, rest = text.strip().partition(" ")
     command, now = command.split("@")[0].lower(), int(time.time())
     if command == "/scan":
         start_background("scan", "--telegram")
         return "🔍 Checking Moodle. I will tell you when it is done."
+    if command == "/find":
+        if len(tidy(rest)) < 2:
+            return "Send what to look for, for example:\n<code>/find residue theorem</code>"
+        start_background("find", "--telegram", f"--query={rest.strip()}")
+        return "🔎 Searching your course files..."
+    if re.fullmatch(r"/get_\d{1,9}", command):
+        start_background("find", "--telegram", f"--send={command[5:]}")
+        return "📤 Sending the file..."
     if command == "/settings":
         return settings_report(load_config())
+    if command == "/folder":
+        return folder_report(load_config())
     if command in SWITCHES:
         return change_switch(command, rest)
     if command in ("/draft", "/guide"):
@@ -2080,6 +2441,48 @@ def handle_updates(cfg, updates):
                 log.error("Reply not sent: %s", e)
 
 
+def start_retry(cfg):
+    """Start a scan if the last one failed because of the network. Returns True if it did."""
+    try:
+        with closing(Store()) as store:
+            due = retry_due(store, cfg, int(time.time()))
+    except sqlite3.OperationalError:        # a scan is saving its results
+        return False
+    if due:
+        log.info("The last scan failed; trying again")
+        start_background("scan", "--retry")
+    return due
+
+
+def code_stamp():
+    try:
+        info = Path(__file__).stat()
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
+
+
+def code_digest():
+    """Identifies this version of the program. None if the file is missing or only half written."""
+    try:
+        source = Path(__file__).read_bytes()
+        compile(source, "moodle_bot.py", "exec")
+        return hashlib.sha256(source).hexdigest()[:16]
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def announce_update(cfg):
+    """After a restart, say so if the program is not the one that ran before."""
+    digest_now = code_digest()
+    with closing(Store()) as store:
+        before = store.get("listener_code")
+        store.set("listener_code", digest_now)
+        store.commit()
+    if before and before != digest_now:
+        tell_owner(cfg, "🔄 The bot was updated and is running the new version.")
+
+
 def cmd_listen(_):
     need_setup()
     with closing(sqlite3.connect(DATA / "listen.db", timeout=0)) as lock:
@@ -2088,8 +2491,20 @@ def cmd_listen(_):
         except sqlite3.OperationalError:
             raise BotError("The listener is already running") from None
         log.info("Listening for Telegram commands")
-        offset, menu_set = 0, False
+        offset, menu_set, quiet_until, updates = 0, False, 0, []
+        started = seen = code_stamp()
+        announce_update(load_config())
         while True:
+            # Stop when the program was replaced: the schedule starts it again within 5 minutes. Wait until the
+            # file stays the same and Telegram knows the last command was handled, or it would be answered twice.
+            stamp = code_stamp()
+            if stamp not in (None, started) and stamp == seen and not updates and code_digest():
+                if not (sys.stdout and sys.stdout.isatty()):
+                    log.info("The program was updated; restarting")
+                    return
+                log.warning("The program was updated. Close this and start it again to use the new version")
+                started = stamp
+            seen = stamp
             cfg = load_config()
             token = cfg["telegram"]["token"]
             try:
@@ -2101,6 +2516,9 @@ def cmd_listen(_):
                 log.warning("Listener: %s", e)
                 time.sleep(30)
                 continue
+            # Telegram answered, so the network is back.
+            if time.time() >= quiet_until and start_retry(cfg):
+                quiet_until = time.time() + RETRY_MINUTES * 60      # let that scan finish
             if updates:
                 offset = updates[-1]["update_id"] + 1
                 handle_updates(cfg, updates)
@@ -2239,7 +2657,7 @@ def cmd_listener(args):
     need_setup()
     if args.state == "on":
         install_job(job(LISTENER_NAME, "listen", always=True))
-        print("Telegram commands start within a minute. Send /help to your bot.")
+        print("Telegram commands start within a minute, and restart by themselves after an update. Send /help to your bot.")
     else:
         remove_job(LISTENER_NAME)
         print("Telegram commands are off.")
@@ -2306,10 +2724,12 @@ def main(argv=None):
         "status": (cmd_status, "show when Moodle was last checked, and what could not be read"),
         "digest": (cmd_digest, "daily deadline summary"),
         "download": (cmd_download, "save course files into folders"),
+        "savefolder": (cmd_savefolder, "see or change where course files are saved"),
         "folder": (cmd_folder, "use your own folder for a course"),
         "autodownload": (cmd_autodownload, "save new files at every scan"),
         "guide": (cmd_document, "how to do an assignment, how hard it is and how long it takes, using Claude Code"),
         "draft": (cmd_document, "write a study draft for an assignment, using Claude Code"),
+        "find": (cmd_find, "search inside your course files"),
         "calendar": (cmd_calendar, "get a link for Google Calendar"),
         "schedule": (cmd_schedule, "scan automatically"),
         "unschedule": (cmd_unschedule, "stop everything automatic"),
@@ -2319,6 +2739,7 @@ def main(argv=None):
     options = {name: sub.add_parser(name, help=text) for name, (_, text) in commands.items()}
     options["login"].add_argument("--semester", help="5-digit code, such as 26271")
     options["scan"].add_argument("--telegram", action="store_true", help="also report the result in Telegram")
+    options["scan"].add_argument("--retry", action="store_true", help="used by the bot after a network problem")
     options["due"].add_argument("--days", type=int, default=DUE_DAYS)
     options["mute"].add_argument("name", nargs="+", help="part of the name, or an id such as assign:12")
     options["unmute"].add_argument("name", nargs="+")
@@ -2327,6 +2748,7 @@ def main(argv=None):
     options["download"].add_argument("--folder", help="where to save files (remembered)")
     options["download"].add_argument("--dry-run", action="store_true", help="only show what is missing")
     options["download"].add_argument("--videos", choices=["on", "off"], help="include videos (remembered)")
+    options["savefolder"].add_argument("path", nargs="*", help="the full path of the folder")
     options["folder"].add_argument("course", nargs="?", help="part of the course name")
     options["folder"].add_argument("path", nargs="?", help="your folder, or off")
     options["autodownload"].add_argument("state", choices=["on", "off"])
@@ -2334,6 +2756,10 @@ def main(argv=None):
         options[kind].add_argument("name", nargs="*", help="part of the name, or an id such as assign:12")
         options[kind].add_argument("--note", default="", help='anything Claude should know, such as "we are group 1"')
         options[kind].add_argument("--telegram", action="store_true", help="also send the result to Telegram")
+    options["find"].add_argument("words", nargs="*", help="a word or phrase")
+    options["find"].add_argument("--query", default="", help="the same, as one argument")
+    options["find"].add_argument("--send", type=int, metavar="ID", help="send a file found earlier to Telegram")
+    options["find"].add_argument("--telegram", action="store_true", help="also send the result to Telegram")
     options["listener"].add_argument("state", choices=["on", "off"])
     options["schedule"].add_argument("--hours", type=int, choices=range(1, 25), metavar="1-24",
                                      default=SCAN_EVERY_HOURS, help="hours between scans (default: 2)")
@@ -2341,7 +2767,7 @@ def main(argv=None):
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     # Windows cannot rotate a log that another process holds open, so the listener has its own.
-    setup_logging({"listen": "listener.log", "draft": "draft.log", "guide": "draft.log"}.get(args.command, "bot.log"))
+    setup_logging({"listen": "listener.log", "draft": "draft.log", "guide": "draft.log", "find": "find.log"}.get(args.command, "bot.log"))
     try:
         commands[args.command][0](args)
     except BotError as e:

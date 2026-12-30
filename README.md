@@ -55,6 +55,7 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 |---|---|
 | `/due` | see unfinished work in the next 2 weeks |
 | `/scan` | check Moodle now |
+| `/find words` | search inside your saved course files (see below) |
 | `/mute name` | stop reminders for an assignment, quiz or whole course |
 | `/unmute name` | turn them back on |
 | `/muted` | list what is muted |
@@ -62,10 +63,11 @@ These work if you turned on the listener (`python moodle_bot.py listener on`).
 | `/settings` | see your settings |
 | `/videos on` or `off` | include or leave out videos in downloads |
 | `/autodownload on` or `off` | save new files at every scan |
+| `/folder` | see where files are saved |
 | `/guide name` | how to do an assignment, how hard it is and how long it takes (PDF, see below) |
 | `/draft name` | write a study draft for an assignment (PDF, see below) |
 
-The bot answers only you. `/scan` runs in the background, so other commands keep working while it checks Moodle and saves files. A changed download setting applies from the next file.
+The bot answers only you. `/scan` runs in the background, so other commands keep working while it checks Moodle and saves files. A changed download setting applies from the next file. If a scan fails because of the network, the listener tries again after a few minutes. After you replace `moodle_bot.py` with a newer version, the listener restarts by itself within about 5 minutes and tells you in Telegram.
 
 ## On your computer
 
@@ -79,6 +81,7 @@ Run these as `python moodle_bot.py <command>` in this folder.
 | `digest 8` | send the daily summary at 8:00; `digest off` stops it |
 | `download` | save files you do not have; add `--dry-run` to see them first, `--course NAME` for one course, or `--videos off` to leave out videos |
 | `download --folder PATH` | choose where files go (default: `UTM Notes` in your home folder) |
+| `savefolder PATH` | the same, without downloading; not possible from Telegram, because `/get_12` can send files from there |
 | `folder COURSE PATH` | use your own folder for a course; new files go into its `Moodle` subfolder |
 | `autodownload on` | save new files at every scan, and say in Telegram where they went |
 | `calendar` | get a private link that Google Calendar can subscribe to |
@@ -86,7 +89,7 @@ Run these as `python moodle_bot.py <command>` in this folder.
 | `unschedule` | stop everything automatic |
 | `login` | log in again, for a new semester or an expired login |
 
-Downloads never overwrite a file. An updated file is saved separately, with its date in the name. In a folder you linked, files you already have are skipped, even if you renamed them.
+Files are saved as semester, course, section. If you move a course folder out of the semester folder, but keep its name and leave it in the download folder or one folder below, new files follow it there. Downloads never overwrite a file. An updated file is saved separately, with its date in the name. In a folder you linked, files you already have are skipped, even if you renamed them.
 
 ## Guides and study drafts (optional)
 
@@ -105,6 +108,16 @@ On your computer, use `python moodle_bot.py guide Assignment 2` or `draft Assign
 - Drafts and guides can be wrong, and the difficulty and hours are estimates. Check each step.
 - **Follow UTM's and your lecturer's rules on AI.** Handing in AI-written work as your own can be academic misconduct. Write the final version yourself.
 
+## Searching your files
+
+`/find residue theorem` lists the saved files and pages with that phrase, or with all of the words, and a line of text around it. Tap `/get_12` next to a file to have it sent to your phone (up to 50 MB). On your computer, use `python moodle_bot.py find residue theorem`.
+
+- It searches your download folder and the folders you linked, in PDF, Word, PowerPoint and text files. No AI is used, and only the answer and the files you ask for go through Telegram.
+- The bot's own folder, which holds your tokens, is never searched or sent.
+- PDFs need one extra program: `pdftotext`, which comes with TeX Live, MiKTeX and [poppler](https://poppler.freedesktop.org), or the Python package from `python -m pip install pypdf`.
+- The first search reads every file and can take a few minutes. After that, only new and changed files are read.
+- Scanned pages have no text to search, and formulas are often stored in a way that cannot be found. Old `.doc` and `.ppt` files, and files of other types, are found by name only.
+
 ## New semester
 
 UTM uses a new site each semester. The bot checks daily and messages you when it appears; run `login` then. The old semester is checked for 4 more weeks.
@@ -117,7 +130,7 @@ UTM uses a new site each semester. The bot checks daily and messages you when it
 
 ## Private files
 
-`data/` holds your Telegram token, Moodle token and scan history. Anyone with these tokens can use your bot or read your Moodle account, so never share or upload that folder, or paste its contents into a GitHub issue. If a token leaks, send `/revoke` to @BotFather for Telegram, and change your UTM password and ask UTM's e-learning support how to reset the Moodle token. Errors are written to `data/bot.log`, `data/listener.log` and `data/draft.log`.
+`data/` holds your Telegram token, Moodle token and scan history. Anyone with these tokens can use your bot or read your Moodle account, so never share or upload that folder, or paste its contents into a GitHub issue. If a token leaks, send `/revoke` to @BotFather for Telegram, and change your UTM password and ask UTM's e-learning support how to reset the Moodle token. It also holds the text of your course files if you use `/find`. Errors are written to `data/bot.log`, `data/listener.log`, `data/draft.log` and `data/find.log`.
 
 ## Tests
 

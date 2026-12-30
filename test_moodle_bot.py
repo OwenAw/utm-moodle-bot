@@ -419,6 +419,19 @@ class BotTest(unittest.TestCase):
         FAKE.broken = set()
         self.assertEqual(self.scan(), "")            # a short failure is not worth a message
 
+    def test_due_warns_when_only_one_semester_is_unreadable(self):
+        cfg = bot.load_config()
+        cfg["sites"]["26272"] = {**cfg["sites"]["26271"], "url": bot.HOME + "/26272"}
+        bot.save_config(cfg)
+        real = bot.get_quizzes
+
+        def get_quizzes(site, courses):
+            if site["url"].endswith("26271"):
+                raise bot.MoodleError("nope", "bad")
+            return real(site, courses)
+        with mock.patch.object(bot, "get_quizzes", get_quizzes):
+            self.assertIn("may be incomplete", self.due()[0])
+
     def test_unreadable_course_is_named_unless_muted(self):
         FAKE.courses.append({"id": 2, "fullname": "Physics"})
         FAKE.contents[2] = []
@@ -475,6 +488,51 @@ class BotTest(unittest.TestCase):
         self.scan()
         with mock.patch.object(bot.time, "time", return_value=NOW + 9 * H):
             self.assertIn("probably off or asleep", self.ask("/status"))
+
+    def retry_due(self, now):
+        with bot.closing(bot.Store()) as store:
+            return bot.retry_due(store, bot.load_config(), now)
+
+    def test_network_failure_is_retried_with_growing_waits(self):
+        self.scan()
+        self.assertFalse(self.retry_due(NOW + D))
+        with mock.patch.object(bot, "get_courses", side_effect=bot.BotError("Network problem: x")):
+            bot.scan(NOW)
+            self.assertFalse(self.retry_due(NOW + 2 * 60))
+            self.assertTrue(self.retry_due(NOW + 3 * 60))
+            bot.scan(NOW + 3 * 60, retry=True)
+            self.assertFalse(self.retry_due(NOW + 8 * 60))
+            self.assertTrue(self.retry_due(NOW + 9 * 60))
+            FAKE.sent.clear()
+            for n in range(5):
+                bot.scan(NOW + n * H, retry=True)
+            self.assertEqual(FAKE.sent, [])         # retries alone never raise the alarm
+            self.assertIn("tries again by itself", self.ask("/status"))
+        FAKE.contents[1][0]["modules"].append(Fake.module(11, "Missed notes", "a.pdf"))
+        FAKE.sent.clear()
+        bot.scan(NOW + 6 * H, retry=True)
+        self.assertIn("Missed notes", "".join(FAKE.sent))
+        self.assertFalse(self.retry_due(NOW + D))
+
+    def test_other_failures_are_not_retried(self):
+        self.scan()
+        for error in (bot.MoodleError("invalidtoken", "bad"), bot.MoodleError("sitemaintenance", "bad"), KeyError("x")):
+            with self.subTest(error), mock.patch.object(bot, "get_courses", side_effect=error):
+                bot.scan(NOW)
+                self.assertFalse(self.retry_due(NOW + D))
+
+    def test_listener_retries_once_the_network_is_back(self):
+        class Stop(Exception):
+            pass
+        with mock.patch.object(bot, "get_courses", side_effect=bot.BotError("Network problem: x")):
+            bot.scan(NOW)
+        polls = [[], bot.BotError("Network problem: x"), [], [], Stop]      # the first answers setMyCommands
+        with mock.patch.object(bot, "telegram", side_effect=polls), mock.patch.object(bot.time, "sleep"), \
+                mock.patch.object(bot.time, "time", return_value=NOW + H), \
+                mock.patch.object(bot.subprocess, "Popen") as start, self.assertRaises(Stop):
+            bot.cmd_listen(None)
+        start.assert_called_once()                  # not again at the next poll
+        self.assertEqual(start.call_args[0][0][-2:], ["scan", "--retry"])
 
     def test_unexpected_errors_are_reported_too(self):
         self.scan()
@@ -739,6 +797,124 @@ class BotTest(unittest.TestCase):
         self.assertIn("/videos on", self.ask("/videos maybe"))
         self.assertEqual(self.ask("/videos on", chat=999), "")
         self.assertEqual(bot.load_config(), before)
+
+    def test_folder_is_only_shown_in_telegram(self):
+        before = bot.load_config()
+        out = self.ask(f"/folder {bot.DATA.parent}")
+        self.assertIn("savefolder", out)
+        self.assertEqual(bot.load_config(), before)
+
+    def test_bot_files_are_never_searched_or_sent(self):
+        root = bot.DATA.parent
+        (root / "notes.txt").write_text("contour")
+        self.set_config(download_folder=str(root))          # the bot is inside the download folder
+        out = self.find("config")
+        self.assertIn("nothing found", out)
+        self.assertIn("notes.txt", self.find("contour"))
+        with bot.closing(bot.open_index()) as db:           # not even if it was listed before
+            db.execute("INSERT INTO files(id,path) VALUES(99,?)", (str(bot.DATA / "config.json"),))
+            db.commit()
+        self.assertIn("no longer there", self.find("--send", "99"))
+        self.assertEqual(FAKE.files, [])
+        self.set_config(course_folders={"26271": {"1": str(bot.DATA)}}, download_folder=str(root / "none"))
+        self.assertIn("no course files", self.find("config"))
+        for private in (bot.DATA, bot.DATA / "x", Path(bot.__file__).parent):
+            self.assertIn("Nothing was changed", bot.change_folder(str(private)))
+
+    def test_change_the_download_folder(self):
+        old, new = bot.DATA.parent / "old", bot.DATA.parent / "My Notes" / "Sem 1"
+        self.set_config(download_folder=str(old), auto_download=True)
+        old.mkdir()
+        self.assertIn(str(old.name), self.ask("/folder"))
+        out = bot.change_folder(f'"{new}"')
+        self.assertIn("did not exist, so I made it", out)
+        self.assertIn("move what is inside", out)
+        self.assertEqual(Path(bot.load_config()["download_folder"]), new.resolve())
+        self.assertEqual(list(new.iterdir()), [])
+        self.assertIn("Sem 1", self.ask("/settings"))
+        self.assertIn("Already set", bot.change_folder(str(new)))
+        before = bot.load_config()
+        (bot.DATA.parent / "file.txt").write_text("x")
+        for bad in ("Notes", "../x", str(bot.DATA.parent / "file.txt"), str(bot.DATA.parent / "file.txt" / "x"), "/a\0b"):
+            with self.subTest(bad):
+                self.assertIn("Nothing was changed", bot.change_folder(bad))
+        self.assertEqual(bot.load_config(), before)
+
+    def test_moved_course_folder_is_used(self):
+        self.prepare_files()
+        root = bot.DATA.parent / "notes"
+        cfg, course = bot.load_config(), {"id": 1, "fullname": "Maths &amp; Stats"}
+        usual = root / "2026-2027 Sem 1" / "Maths & Stats"
+
+        def home():
+            return bot.course_home(cfg, "26271", course)
+        self.assertEqual(home(), usual)                 # nothing there yet
+        (root / "2025-2026 Sem 1" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), usual)                 # an earlier semester
+        (root / "Year 3" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), root / "Year 3" / "Maths & Stats")
+        self.scan()
+        self.assertEqual(self.downloads(), ["Year 3/Maths & Stats/Week 1/n1.pdf"])
+        (root / "Backup" / "Maths & Stats").mkdir(parents=True)
+        self.assertEqual(home(), usual)                 # not clear which one
+        usual.mkdir(parents=True)
+        (root / "Backup" / "Maths & Stats").rmdir()
+        self.assertEqual(home(), usual)
+        (root / "Maths & Stats").mkdir()
+        self.assertEqual(home(), root / "Maths & Stats")
+
+    def test_new_folder_gets_the_next_files(self):
+        self.prepare_files()
+        self.scan()
+        new = bot.DATA.parent / "new"
+        with mock.patch.object(bot, "setup_logging"):
+            self.assertEqual(bot.main(["savefolder", str(new)]), 0)
+        self.assertEqual(self.scan(), "")
+        FAKE.contents[1][0]["modules"].append(Fake.module(11, "More", "n2.pdf"))
+        FAKE.contents[1][0]["modules"][1]["contents"][0]["fileurl"] = (
+            bot.HOME + "/26271/webservice/pluginfile.php/1/b")
+        self.scan()
+        self.assertEqual([p.name for p in new.rglob("*.pdf")], ["n2.pdf"])
+
+    def listen(self, *polls, terminal=False):
+        """Run the listener until the polls are used up. A function is called before its poll returns nothing."""
+        class Stop(Exception):
+            pass
+        calls, polls = [], iter(polls)
+
+        def telegram(token, method, **params):
+            calls.append(method)
+            if method != "getUpdates":
+                return {}
+            step = next(polls, Stop)
+            if step is Stop:
+                raise Stop
+            return step() or [] if callable(step) else step
+        with mock.patch.object(bot, "telegram", telegram), mock.patch.object(bot.sys, "stdout") as out:
+            out.isatty.return_value = terminal
+            try:
+                bot.cmd_listen(None)
+                return "restarted", calls
+            except Stop:
+                return "running", calls
+
+    def test_listener_restarts_after_an_update(self):
+        program = bot.DATA.parent / "program.py"
+        program.write_text("a = 1")
+        message = [{"update_id": 1, "message": {"chat": {"id": 1}, "text": "/help"}}]
+        with mock.patch.object(bot, "__file__", str(program)):
+            self.assertEqual(self.listen([], [], [])[0], "running")
+            state, calls = self.listen([], lambda: program.write_text("a = 22") and None, [], [], [])
+            self.assertEqual((state, calls.count("getUpdates")), ("restarted", 3))
+            state, calls = self.listen([])                       # the new version says so, once
+            self.assertEqual(calls.count("sendMessage"), 1)
+            self.assertNotIn("sendMessage", self.listen([])[1])
+            # Half-written code is left alone, and a command is confirmed to Telegram first.
+            self.assertEqual(self.listen(lambda: program.write_text("a = (") and None, [], [])[0], "running")
+            state, calls = self.listen(lambda: program.write_text("a = 333") and None, message, [], [], [])
+            self.assertEqual((state, calls.count("getUpdates")), ("restarted", 3))
+            self.assertEqual(self.listen(lambda: program.write_text("a = 4444") and None, [], [], terminal=True)[0],
+                             "running")
 
     def test_switches_keep_changes_made_on_the_computer(self):
         old = bot.load_config()
@@ -1237,6 +1413,122 @@ class BotTest(unittest.TestCase):
             _, seen = self.draft("Old work")
         self.assertEqual(seen["prompts"], [])
         self.assertIn("Another draft", FAKE.sent[-1])
+
+    # ---- searching course files ----
+
+    def course_library(self):
+        """A download folder with a PDF, a presentation, a Word file and files that can only be found by name."""
+        root = bot.DATA.parent / "notes"
+        self.set_config(download_folder=str(root))
+        maths = root / "2026-2027 Sem 1" / "SSCM3503-01 KOMPLEKS (COMPLEX VARIABLES)"
+        (maths / "Week 1").mkdir(parents=True)
+        (maths / "AI Drafts").mkdir()
+        (maths / "Week 1" / "ch5.pdf").write_bytes(b"pdf")
+        (maths / "Week 1" / "Residue tutorial.ppt").write_bytes(b"old")
+        (maths / "AI Drafts" / "draft.md").write_text("residue theorem")
+        with zipfile.ZipFile(maths / "Week 1" / "slides.pptx", "w") as z:
+            for n, text in ((1, "Welcome"), (2, "Poles &amp; residues")):
+                z.writestr(f"ppt/slides/slide{n}.xml", f"<a:p>{text}</a:p>")
+        with zipfile.ZipFile(maths / "Week 1" / "plan.docx", "w") as z:
+            z.writestr("word/document.xml", "<w:p>The string theory of A&lt;B</w:p>")
+        return maths / "Week 1"
+
+    PDF = ["Intro", "By the resi-\r\ndue\r\ntheorem, a ﬁnite sum <of> terms", "", "Residue theorem again"]
+
+    def find(self, *argv, reader="pypdf", pages=None):
+        FAKE.sent.clear()
+        with mock.patch.object(bot, "pdf_reader", return_value=reader), mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "pdf_pages", side_effect=pages or (lambda *a: self.PDF)) as self.read:
+            bot.main(["find", "--telegram", *argv])
+        return "\n".join(FAKE.sent)
+
+    def test_find_shows_file_page_and_text(self):
+        self.course_library()
+        out = self.find("residue", "theorem")
+        self.assertIn("<b>Complex Variables</b>", out)
+        self.assertRegex(out, r"ch5\.pdf, p\. 2, 4 - /get_\d+")
+        self.assertIn("By the <b>residue theorem</b>, a finite sum &lt;of&gt; terms", out)
+        self.assertNotIn("draft.md", out)
+        out = self.find("--query=RESIDUE")
+        self.assertIn("slides.pptx, slide 2", out)
+        self.assertIn("Residue tutorial.ppt", out)              # by its name
+        self.assertIn("1 old .doc or .ppt", out)
+        self.assertEqual(self.read.call_count, 0)               # nothing changed, so nothing is read again
+
+    def test_find_names_the_course_after_folders_were_moved(self):
+        week = self.course_library()
+        week.parent.rename(bot.DATA.parent / "notes" / week.parent.name)
+        self.assertIn("<b>Complex Variables</b>", self.find("theorem"))
+
+    def test_find_words_apart_and_word_starts(self):
+        self.course_library()
+        self.assertIn("ch5.pdf, p. 2", self.find("terms finite"))
+        self.assertIn("nothing found", self.find("ring"))       # not inside "string"
+        self.assertIn("plan.docx - /get_", self.find("a<b"))
+        self.assertIn("nothing found", self.find("--query=--x (["))
+
+    def test_find_follows_changed_and_deleted_files(self):
+        week = self.course_library()
+        self.find("theorem")
+        (week / "ch5.pdf").write_bytes(b"new pdf")
+        self.assertIn("nothing found", self.find("theorem", pages=lambda *a: ["Other"]))
+        (week / "ch5.pdf").unlink()
+        self.assertIn("nothing found", self.find("other"))
+        with bot.closing(bot.open_index()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM files WHERE path LIKE '%ch5%'").fetchone()[0], 0)
+
+    def test_find_without_a_pdf_reader(self):
+        self.course_library()
+        out = self.find("theorem", reader=None)
+        self.assertIn("1 PDF file(s) were searched by name only", out)
+        self.assertIn("pip install pypdf", out)
+        self.assertIn("ch5.pdf, p. 2", self.find("theorem"))    # read as soon as there is one
+
+    def test_find_survives_damaged_and_scanned_files(self):
+        week = self.course_library()
+        (week / "broken.pptx").write_bytes(b"not a zip")
+        out = self.find("poles", pages=lambda *a: ["", " "])
+        self.assertIn("slides.pptx", out)
+        self.assertIn("1 scanned or without text", out)
+        self.assertIn("1 damaged", out)
+
+    def test_find_in_a_linked_folder(self):
+        mine = bot.DATA.parent / "My Maths"
+        mine.mkdir()
+        (mine / "past paper.txt").write_text("Evaluate the contour integral")
+        self.set_config(course_folders={"26271": {"1": str(mine)}}, download_folder=str(bot.DATA.parent / "none"))
+        self.assertIn("My Maths", self.find("contour"))
+        self.set_config(course_folders={})
+        self.assertIn("no course files", self.find("contour"))
+
+    def test_found_file_is_sent(self):
+        week = self.course_library()
+        number = bot.re.search(r"ch5\.pdf.*?/get_(\d+)", self.find("theorem"))[1]
+        self.find("--send", number)
+        self.assertEqual(FAKE.files, [("ch5.pdf", b"pdf")])
+        with mock.patch.object(bot, "SEND_LIMIT_MB", 0):
+            self.assertIn("does not accept", self.find("--send", number))
+        (week / "ch5.pdf").unlink()
+        self.assertIn("no longer there", self.find("--send", number))
+        self.assertIn("no longer there", self.find("--send", "999"))
+        self.assertEqual(len(FAKE.files), 1)
+
+    def test_find_from_telegram(self):
+        with mock.patch.object(bot.subprocess, "Popen") as start:
+            self.assertIn("Send what to look for", self.ask("/find"))
+            self.assertEqual(self.ask("/find x y", chat=999), "")
+            self.ask("/get_1x")
+            start.assert_not_called()
+            self.assertIn("Searching", self.ask("/find --send 3"))
+            self.assertEqual(start.call_args[0][0][-3:], ["find", "--telegram", "--query=--send 3"])
+            self.assertIn("Sending", self.ask("/get_12"))
+            self.assertEqual(start.call_args[0][0][-3:], ["find", "--telegram", "--send=12"])
+
+    def test_second_search_waits(self):
+        self.course_library()
+        with bot.closing(bot.sqlite3.connect(bot.DATA / "find.db")) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertIn("still running", self.find("theorem"))
 
     def test_second_scan_is_blocked(self):
         with bot.closing(bot.sqlite3.connect(bot.DATA / "lock.db")) as lock:
